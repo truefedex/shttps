@@ -58,6 +58,8 @@ import com.phlox.simpleserver.exec.CgiType
 import io.github.vinceglb.autolaunch.AutoLaunch
 import androidx.compose.runtime.State
 import kotlinx.coroutines.flow.MutableSharedFlow
+import com.phlox.simpleserver.screens.domain.DomainNameScreen
+import com.phlox.simpleserver.screens.domain.DomainNameViewModel
 import com.phlox.simpleserver.screens.profiles.ProfilesScreen
 import com.phlox.simpleserver.screens.profiles.ProfilesViewModel
 import com.phlox.simpleserver.profiles.ConfigProfiles
@@ -74,6 +76,7 @@ fun AppNavigationGraph(
     appSettingsDir: File,
     //null when an explicit config path was given on the command line
     profiles: ConfigProfiles?,
+    startedWithSystem: Boolean,
     onHideAppToTrayValueChange: () -> Unit,
     mainWindowEvents: MutableSharedFlow<MainWindowEvents>,
     serverRunning: MutableState<Boolean>,
@@ -85,7 +88,7 @@ fun AppNavigationGraph(
 ) {
     val homeViewModel: HomeViewModel = viewModel { HomeViewModel(
         appScope, config, appSettingsDir, mainWindowEvents, serverRunning, autoLaunch,
-        approvalController, screenAccessController, profiles
+        approvalController, screenAccessController, profiles, startedWithSystem
     ) }
     val redirectionsListViewModel: RedirectionsListViewModel = viewModel { RedirectionsListViewModel() }
     val corsRulesListViewModel: CORSRulesListViewModel = viewModel { CORSRulesListViewModel() }
@@ -125,6 +128,9 @@ fun AppNavigationGraph(
                 },
                 onNavigateToCgiList = {
                     navController.navigate(CgiListScreenRoute)
+                },
+                onNavigateToDomainName = {
+                    navController.navigate(DomainNameRoute)
                 },
                 onNavigateToChannelsList = {
                     navController.navigate(ChannelsListScreenRoute)
@@ -169,6 +175,23 @@ fun AppNavigationGraph(
                     }
                 )
             }
+        }
+
+        composable<DomainNameRoute> {
+            val domainNameViewModel: DomainNameViewModel = viewModel {
+                DomainNameViewModel(
+                    config = homeViewModel.config,
+                    ddnsStatus = homeViewModel.ddnsStatus,
+                    portMappingStatus = homeViewModel.portMappingStatus,
+                    lanNameStatus = homeViewModel.lanNameStatus,
+                    onSettingsChanged = { homeViewModel.applyDomainNameSettings(it) },
+                    onUpdateNow = { homeViewModel.updateDdnsNow() }
+                )
+            }
+            DomainNameScreen(
+                viewModel = domainNameViewModel,
+                onNavigateBack = { navController.popBackStack() }
+            )
         }
 
         composable<ChannelsListScreenRoute> {

@@ -15,9 +15,14 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.util.Collections;
 
+/**
+ * Every access is synchronized: a setter changes a plain {@link JSONObject} and rewrites the whole
+ * file, and it is called by the user interface as well as by request and background threads.
+ */
 @SuppressWarnings({"deprecation"})
 public class SHTTPSConfigImpl implements SHTTPSConfig {
     private final JSONObject json;
@@ -47,14 +52,14 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     @Override
-    public DocumentFile getRootDir() {
+    public synchronized DocumentFile getRootDir() {
         String rootDirStr = json.optString(KEY_ROOT_DIR, null);
         if (rootDirStr == null || rootDirStr.isEmpty()) return null;
         return RawDocumentFile.fromFile(Paths.get(RawDocumentFile.toFilePath(rootDirStr)).toFile());
     }
 
     @Override
-    public void setRootDir(String value) {
+    public synchronized void setRootDir(String value) {
         if (value != null) {
             value = RawDocumentFile.toFilePath(value);
         }
@@ -63,7 +68,7 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     @Override
-    public KeyStore getTLSCert() {
+    public synchronized KeyStore getTLSCert() {
         String path = json.optString(KEY_TLS_CERT, null);
         if (path == null || path.isEmpty()) return null;
         try (FileInputStream fis = new FileInputStream(path)) {
@@ -100,7 +105,7 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     @Override
-    public void setTLSCert(byte[] value) {
+    public synchronized void setTLSCert(byte[] value) {
         //on commandline we assume value is path to file
         if (value == null) {
             json.remove(KEY_TLS_CERT);
@@ -112,7 +117,7 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     @Override
-    public byte[] getTLSCertBytes() {
+    public synchronized byte[] getTLSCertBytes() {
         // On desktop the certificate is stored on disk and KEY_TLS_CERT contains the file path.
         String path = json.optString(KEY_TLS_CERT, null);
         if (path == null || path.isEmpty()) return null;
@@ -138,7 +143,7 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     public static final String DEFAULT_DATABASE_FILE_NAME = "database.sqlite";
 
     @Override
-    public void installTLSCertBytes(byte[] bytes) {
+    public synchronized void installTLSCertBytes(byte[] bytes) {
         if (bytes == null) {
             // Clear the cert.
             setTLSCert(null);
@@ -177,6 +182,25 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     /**
+     * Makes a key store that was put together from other files the certificate of this config. Unlike
+     * {@link #installTLSCertBytes} it never writes to the path set now, which may be a file of the
+     * user's that was only ever read.
+     *
+     * @param password of the store and of the key in it
+     */
+    public synchronized void installConvertedTLSCert(byte[] keyStore, String password) throws IOException {
+        File parent = file.getAbsoluteFile().getParentFile();
+        Files.createDirectories(parent.toPath());
+        File target = new File(parent, IMPORTED_TLS_CERT_FILE_NAME);
+        File written = new File(parent, IMPORTED_TLS_CERT_FILE_NAME + ".tmp");
+        Files.write(written.toPath(), keyStore);
+        Files.move(written.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        setTLSCert(target.getAbsolutePath().getBytes());
+        setTLSKeystorePassword(password);
+        setTLSKeyPassword(null);
+    }
+
+    /**
      * A database file next to the config file, rather than a fixed spot under the home directory:
      * the command line build takes an arbitrary {@code --config} path, and two servers started from
      * two configs must not end up sharing one SQLite file, one WAL and one users table.
@@ -190,50 +214,50 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
     }
 
     @Override
-    public int getInt(String key, int defaultValue) {
+    public synchronized int getInt(String key, int defaultValue) {
         return json.optInt(key, defaultValue);
     }
 
     @Override
-    public void setInt(String key, int value) {
+    public synchronized void setInt(String key, int value) {
         json.put(key, value);
         save();
     }
 
     @Override
-    public boolean getBoolean(String key, boolean defaultValue) {
+    public synchronized boolean getBoolean(String key, boolean defaultValue) {
         return json.optBoolean(key, defaultValue);
     }
 
     @Override
-    public void setBoolean(String key, boolean value) {
+    public synchronized void setBoolean(String key, boolean value) {
         json.put(key, value);
         save();
     }
 
     @Override
-    public String getString(String key, String defaultValue) {
+    public synchronized String getString(String key, String defaultValue) {
         return json.optString(key, defaultValue);
     }
 
     @Override
-    public void setString(String key, String value) {
+    public synchronized void setString(String key, String value) {
         json.put(key, value);
         save();
     }
 
     @Override
-    public void setJSONArray(String key, JSONArray value) {
+    public synchronized void setJSONArray(String key, JSONArray value) {
         json.put(key, value);
         save();
     }
 
     @Override
-    public JSONArray getJsonArray(String key, JSONArray defaultValue) {
+    public synchronized JSONArray getJsonArray(String key, JSONArray defaultValue) {
         return json.optJSONArray(key, defaultValue);
     }
 
-    private void save() {
+    private synchronized void save() {
         if (batchModifications) {
             return;
         }
@@ -244,16 +268,16 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
         }
     }
 
-    public void startBatchModifications() {
+    public synchronized void startBatchModifications() {
         batchModifications = true;
     }
 
-    public void endBatchModifications() {
+    public synchronized void endBatchModifications() {
         batchModifications = false;
         save();
     }
 
-    public void saveDefaultValues() {
+    public synchronized void saveDefaultValues() {
         startBatchModifications();
         json.put(KEY_CONFIG_VERSION, SHTTPSConfig.CONFIG_VERSION);
         json.put(KEY_PORT, getPort());
@@ -281,6 +305,16 @@ public class SHTTPSConfigImpl implements SHTTPSConfig {
         json.put(KEY_STORE_USERS_IN_DATABASE, isStoreUsersInDatabase());
         json.put(KEY_HOST, getHost());
         json.put(KEY_VERIFY_HOST, getVerifyHost());
+        json.put(KEY_EXTERNAL_HOST, getExternalHost());
+        json.put(KEY_EXTERNAL_PORT, getExternalPort());
+        json.put(KEY_UPNP_ENABLED, isUpnpEnabled());
+        json.put(KEY_LAN_NAME, getLanName());
+        json.put(KEY_DDNS_ENABLED, isDdnsEnabled());
+        json.put(KEY_DDNS_PROVIDER, getDdnsProvider().id);
+        json.put(KEY_DDNS_SERVER, getDdnsServer());
+        json.put(KEY_DDNS_USERNAME, getDdnsUsername());
+        json.put(KEY_DDNS_SECRET, getDdnsSecret());
+        json.put(KEY_DDNS_URL, getDdnsUrl());
         json.put(KEY_ALLOW_USER_REGISTRATION, isAllowedUserRegistration());
         json.put(KEY_DEFAULT_ROLE_FOR_NEW_USER, getDefaultRoleForNewUser());
         json.put(KEY_GLOBAL_RATE_LIMIT, getGlobalRateLimit());

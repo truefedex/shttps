@@ -29,6 +29,7 @@ public class Request {
 
     public static final String HEADER_IF_MODIFIED_SINCE = "if-modified-since";
     public static final String HEADER_IF_NONE_MATCH = "if-none-match";
+    public static final String HEADER_IF_RANGE = "if-range";
     public static final String HEADER_AUTHORIZATION = "authorization";
     public static final String HEADER_RANGE = "range";
     public static final String HEADER_CONTENT_TYPE = "content-type";
@@ -40,6 +41,7 @@ public class Request {
     public static final String HEADER_CONNECTION  =  "connection";
     public static final String HEADER_USER_AGENT  =  "user-agent";
     public static final String HEADER_ACCEPT  =  "accept";
+    public static final String HEADER_ACCEPT_ENCODING = "accept-encoding";
     public static final String HEADER_ORIGIN = "origin";
     public static final String HEADER_ACCESS_CONTROL_REQUEST_METHOD = "access-control-request-method";
     public static final String HEADER_ACCESS_CONTROL_REQUEST_HEADERS = "access-control-request-headers";
@@ -50,6 +52,9 @@ public class Request {
     public static final String CONTENT_TYPE_MULTIPART_FORM = "multipart/form-data";
     public static final String CONTENT_TYPE_URL_ENCODED_FORM = "application/x-www-form-urlencoded";
 
+    public static final String PROTOCOL_HTTP_1_1 = "HTTP/1.1";
+    public static final String PROTOCOL_HTTP_1_0 = "HTTP/1.0";
+
     public static final String TRANSFER_ENCODING_CHUNKED  =  "chunked";
     public static final String CONNECTION_CLOSE = "close";
     private static final List<String> requestTypesThatTypicallyShouldHaveABody = List.of(
@@ -57,6 +62,8 @@ public class Request {
     );
 
     public String method;
+    //the protocol version the client speaks, "HTTP/1.1" or "HTTP/1.0"
+    public String protocol = PROTOCOL_HTTP_1_1;
     public String rawPathAndQuery;
     public String path;
     public MultiMap<String, String> queryParams = new MultiMap<>();

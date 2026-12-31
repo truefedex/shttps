@@ -53,20 +53,23 @@ public class DatabaseFabricAndroid implements SHTTPSDatabaseFabric {
         return new DatabaseAndroid(context, databaseDirectory, databaseFile.getName());
     }
 
+    /** Throws if the stream cannot be read to its end or is no database, and leaves no file then. */
     @Override
-    public Database importDatabase(InputStream inputStream) {
+    public Database importDatabase(InputStream inputStream) throws Exception {
         if (!databasesDir.exists()) {
             databasesDir.mkdirs();
         }
         String uniqueDatabaseName = "database" + System.currentTimeMillis() + ".db";
         File databaseFile = new File(databasesDir, uniqueDatabaseName);
-        try (FileOutputStream fileOutputStream = new FileOutputStream(databaseFile); inputStream) {
-            Utils.copyStream(inputStream, fileOutputStream);
+        try {
+            try (FileOutputStream fileOutputStream = new FileOutputStream(databaseFile); inputStream) {
+                Utils.copyStream(inputStream, fileOutputStream);
+            }
+            return new DatabaseAndroid(context, databasesDir, uniqueDatabaseName);
         } catch (Exception e) {
-            e.printStackTrace();
+            SQLiteDatabase.deleteDatabase(databaseFile);
+            throw e;
         }
-
-        return new DatabaseAndroid(context, databasesDir, uniqueDatabaseName);
     }
 
     @Override

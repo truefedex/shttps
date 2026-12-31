@@ -19,6 +19,8 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Size;
 
+import com.phlox.server.PlainHttpDetector;
+import com.phlox.server.ProtocolNegotiator;
 import com.phlox.server.utils.SHTTPSLoggerProxy;
 import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.server.platform.MimeTypeMap;
@@ -443,5 +445,15 @@ public class PlatformUtilsAndroid implements SHTTPSPlatformUtils {
             default:
                 return null;
         }
+    }
+
+    @Override
+    public ProtocolNegotiator getProtocolNegotiator() {
+        return new ProtocolNegotiatorAndroid();
+    }
+
+    @Override
+    public PlainHttpDetector getPlainHttpDetector() {
+        return new PlainHttpDetectorAndroid();
     }
 }

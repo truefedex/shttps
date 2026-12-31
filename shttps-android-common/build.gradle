@@ -23,6 +23,10 @@ android {
         main {
             assets.srcDirs = ['src/main/assets', '../shttps-common/shared-assets']
         }
+        androidTest {
+            //the certificate files are those of the tests there
+            resources.srcDirs += ['../shttps-common/src/test/resources']
+        }
     }
 }
 

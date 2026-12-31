@@ -86,7 +86,8 @@ fun LogsScreen(
     val exportLogsTitle = stringResource(Res.string.export_logs)
     var menuExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uiState.logs.size) {
+    //not the size, which stops changing once the log is full
+    LaunchedEffect(uiState.logs.firstOrNull()?.id) {
         if (uiState.logs.isNotEmpty()) {
             listState.animateScrollToItem(0)
         }
@@ -238,7 +239,10 @@ fun LogsScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = stringResource(Res.string.start_server_to_see_logs),
+                            text = stringResource(
+                                if (uiState.isSwitchedOff) Res.string.logs_switched_off
+                                else Res.string.start_server_to_see_logs
+                            ),
                             style = MaterialTheme.typography.body2,
                             color = MaterialTheme.colors.onSurface.copy(alpha = 0.4f),
                         )
@@ -255,7 +259,7 @@ fun LogsScreen(
                     ) {
                         items(
                             items = uiState.filteredLogs,
-                            key = { System.identityHashCode(it) },
+                            key = { it.id },
                         ) { logEntry ->
                             LogEntryCard(
                                 logEntry = logEntry,
@@ -281,7 +285,7 @@ fun LogsScreen(
                 ) {
                     items(
                         items = uiState.filteredLogs,
-                        key = { System.identityHashCode(it) },
+                        key = { it.id },
                     ) { logEntry ->
                         LogEntryCard(
                             logEntry = logEntry,
@@ -344,7 +348,7 @@ private fun LogDetailScrollDialog(
                         .heightIn(min = 120.dp, max = 480.dp),
                 ) {
                     Text(
-                        text = LogEntryDetailFormatter.format(entry, labels),
+                        text = LogEntryDetailFormatter.formatForDisplay(entry, labels),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         color = MaterialTheme.colors.onSurface,
@@ -408,7 +412,7 @@ private fun LogDetailSidePane(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = LogEntryDetailFormatter.format(entry, labels),
+                    text = LogEntryDetailFormatter.formatForDisplay(entry, labels),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     color = MaterialTheme.colors.onSurface,
@@ -546,9 +550,14 @@ private fun exportLogs(
     val dir = dialog.directory ?: return
     val name = dialog.file ?: return
     val target = File(dir, name)
-    val text = entries.joinToString(separator = "\n\n") { LogEntryDetailFormatter.format(it, labels) }
     try {
-        target.writeText(text, Charsets.UTF_8)
+        //entry by entry: the log may be as large as an eighth of the memory
+        target.bufferedWriter(Charsets.UTF_8).use { writer ->
+            entries.forEachIndexed { index, entry ->
+                if (index > 0) writer.write("\n\n")
+                writer.write(LogEntryDetailFormatter.format(entry, labels))
+            }
+        }
     } catch (e: Exception) {
         println("Failed to export logs: ${e.message}")
     }

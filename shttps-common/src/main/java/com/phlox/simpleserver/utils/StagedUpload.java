@@ -47,7 +47,7 @@ public final class StagedUpload {
 
     private StagedUpload(DocumentFile temp, String fileName, @Nullable DocumentFile existing,
                          StorageQuota quota, long previousSize, long expectedSize,
-                         ProgressOutputStream progress) {
+                         ProgressOutputStream progress, int bufferSize) {
         this.temp = temp;
         this.fileName = fileName;
         this.existing = existing;
@@ -55,7 +55,7 @@ public final class StagedUpload {
         this.previousSize = previousSize;
         this.expectedSize = expectedSize;
         this.progress = progress;
-        this.stream = new BufferedOutputStream(progress);
+        this.stream = new BufferedOutputStream(progress, bufferSize);
     }
 
     /**
@@ -64,7 +64,7 @@ public final class StagedUpload {
      */
     public static StagedUpload open(@NotNull DocumentFile parent, String mime, @NotNull String fileName,
                                     @Nullable DocumentFile existing, @NotNull StorageQuota quota,
-                                    long expectedSize,
+                                    long expectedSize, int bufferSize,
                                     @NotNull StorageQuota.QuotaExceededExceptionFactory errors,
                                     @NotNull StreamOpener opener) throws Exception {
         long previousSize = existing != null && existing.exists() ? existing.length() : 0L;
@@ -82,7 +82,7 @@ public final class StagedUpload {
         //previousSize 0: the old file is still on disk until the commit, so it frees nothing yet
         ProgressOutputStream progress = new ProgressOutputStream(raw, 1024 * 1024,
                 quota.newWriteListener(parent, temp, expectedSize, 0L, errors));
-        return new StagedUpload(temp, fileName, existing, quota, previousSize, expectedSize, progress);
+        return new StagedUpload(temp, fileName, existing, quota, previousSize, expectedSize, progress, bufferSize);
     }
 
     public static String stagingName(String fileName) {
@@ -149,16 +149,25 @@ public final class StagedUpload {
     private boolean replace() {
         if (existing != null && existing.exists()) {
             String backup = stagingName(fileName);
-            if (!existing.renameTo(backup)) {
+            if (!rename(existing, backup)) {
                 return false;
             }
-            if (!temp.renameTo(fileName)) {
-                existing.renameTo(fileName);
+            if (!rename(temp, fileName)) {
+                rename(existing, fileName);
                 return false;
             }
             existing.delete();
             return true;
         }
-        return temp.renameTo(fileName);
+        return rename(temp, fileName);
+    }
+
+    /** Android's content providers throw where a plain file would answer false. */
+    private static boolean rename(DocumentFile file, String name) {
+        try {
+            return file.renameTo(name);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 }

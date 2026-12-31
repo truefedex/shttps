@@ -17,6 +17,7 @@ import com.phlox.simpleserver.AppConfig
 import com.phlox.simpleserver.MainWindowEvents
 import com.phlox.simpleserver.SHTTPSApp
 import com.phlox.simpleserver.SHTTPSConfig
+import com.phlox.simpleserver.ServerLimit
 import com.phlox.simpleserver.auth.User
 import com.phlox.simpleserver.backup.DataExporter
 import com.phlox.simpleserver.backup.DataImporter
@@ -47,6 +48,10 @@ import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_disab
 import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_enable_autostart
 import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_switch_profile
 import com.phlox.simpleserver.shttps_desktop.generated.resources.folder_not_allowed_app_storage
+import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_generate_certificate
+import com.phlox.simpleserver.shttps_desktop.generated.resources.certificate_error_key_mismatch
+import com.phlox.simpleserver.shttps_desktop.generated.resources.certificate_error_unreadable
+import com.phlox.simpleserver.shttps_desktop.generated.resources.certificate_error_unsupported_key
 import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_load_tls_certificate
 import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_open_database
 import com.phlox.simpleserver.shttps_desktop.generated.resources.failed_to_start_server
@@ -54,6 +59,21 @@ import com.phlox.simpleserver.shttps_desktop.generated.resources.port_already_in
 import org.jetbrains.compose.resources.getString
 import com.phlox.simpleserver.ext.DesktopExtension
 import com.phlox.simpleserver.ext.DesktopExtensions
+import com.phlox.simpleserver.ext.VerificationResult
+import com.phlox.simpleserver.licensing.EditionLicenseState
+import com.phlox.simpleserver.acme.AcmeSettings
+import com.phlox.simpleserver.acme.AcmeStatus
+import com.phlox.simpleserver.ddns.DdnsStatus
+import com.phlox.simpleserver.ddns.DomainNameSettings
+import com.phlox.simpleserver.ddns.HostVerification
+import com.phlox.simpleserver.mdns.LanNameStatus
+import com.phlox.simpleserver.upnp.PortMappingStatus
+import com.phlox.simpleserver.licensing.EditionLicensing
+import com.phlox.simpleserver.screens.home.dialogs.CertificateImportStep
+import com.phlox.simpleserver.tls.CertificateFiles
+import com.phlox.simpleserver.tls.GeneratedCertificate
+import com.phlox.simpleserver.tls.ServerCertificate
+import com.phlox.simpleserver.tls.ServerKeyStore
 import com.phlox.simpleserver.utils.SHTTPSPlatformUtils
 import com.phlox.simpleserver.utils.Utils
 import com.phlox.simpleserver.utils.openSystemSettings
@@ -70,10 +90,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.BindException
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
+import java.text.DateFormat
 import java.util.EnumSet
 import java.util.Objects
 
@@ -91,6 +113,9 @@ data class HomeState(
     val webDavEnabled: Boolean = false,
     val useTlsEncryption: Boolean = false,
     val tlsCertPath: String? = null,
+    /** Let's Encrypt is chosen, though a certificate from a file comes first. */
+    val acmeEnabled: Boolean = false,
+    val acmeTermsAccepted: Boolean = false,
     val isDatabaseEnabled: Boolean = false,
     val databasePath: String = "",
     val enabledDatabaseEditingApi: Boolean = false,
@@ -113,16 +138,24 @@ data class HomeState(
     //and likewise an input injection one, see RemoteInputProvider - the two are separate because
     //watching a screen and driving it are separate abilities a platform may have one of
     val remoteControlSupported: Boolean = false,
+    //the build ships one of the two above, but they belong to a paid edition that has not been
+    //activated - the settings then offer activation in their place, see EditionLicense
+    val editionLocked: Boolean = false,
     val autostartManagedBySystem: Boolean = false,
     val shutdownTimeout: Int = 15 * 60, // in seconds
     val customHeaders: String = "",
     val defaultTextCharset: String? = null,
+    val compressionEnabled: Boolean = true,
+    //see SHTTPSConfig.getFileCacheMaxAgeSeconds() for what zero and less stand for
+    val fileCacheMaxAgeSeconds: Int = SHTTPSConfig.FILE_CACHE_UNSPECIFIED,
+    val fileCachePrivate: Boolean = false,
+    val serverLimits: Map<ServerLimit, Int> = emptyMap(),
+    val atomicUploads: Boolean = false,
     // null - all interfaces, otherwise the indices of the interfaces the persisted allow-list
     // resolves to right now. Config entries naming interfaces that are absent at the moment
     // resolve to nothing and are not listed here, but are still kept in the config.
     val allowedNetworkInterfaces: Array<Int>? = null,
     val verifyHost: Boolean = false,
-    val hostname: String? = null,
     val authMode: SHTTPSConfig.AuthMode = SHTTPSConfig.AuthMode.NONE,
     val globalRateLimitPerMinute: Int = 0,
     val rateLimiterTrustToIPHeaders: Boolean = false,
@@ -143,12 +176,26 @@ data class HomeState(
     //set when the startup update check found a newer release than this build, and the user has
     //neither skipped that version nor dismissed the prompt yet
     val availableUpdate: LatestRelease? = null,
+    //set when the startup check found the stored license revoked; cleared once the user has seen it
+    val licenseRevoked: Boolean = false,
     /**
      * Name of the config profile being served, or null while there is only one - switching is
      * otherwise invisible, and a single profile install should look exactly as it did.
      */
     val activeProfileName: String? = null,
 )
+
+/** What the settings show of the certificate the server uses. */
+data class CertificateInfo(
+    val fingerprint: String,
+    val validUntil: String,
+    val source: ServerKeyStore.Source,
+    /** The domain name of the server, if the certificate is not valid for it. */
+    val missingDomainName: String?,
+)
+
+/** A chain takes a few kilobytes; whatever is larger than this is something else. */
+private const val MAX_CERTIFICATE_FILE_SIZE = 1024 * 1024
 
 class HomeViewModel(
     val appScope: ApplicationScope,
@@ -162,10 +209,32 @@ class HomeViewModel(
     //null when the app was started with an explicit config path: that mode is one file by
     //definition, so there is nothing to switch between and no manager to offer
     val profiles: ConfigProfiles? = null,
+    //only a constructor parameter: it is about this launch, so a later profile switch must not see it
+    startedWithSystem: Boolean = false,
 ): ViewModel(), SHTTPSApp.Callback {
     private val logger = SHTTPSLoggerProxy.getLogger("HomeViewModel")
     private val _uiState = MutableStateFlow(HomeState())
     val uiState: StateFlow<HomeState> = _uiState.asStateFlow()
+    //a flow of its own rather than a field of HomeState: it is written by the DDNS thread, and
+    //_uiState is updated by copying it, which would lose a change made at the same moment
+    private val _ddnsStatus = MutableStateFlow<DdnsStatus?>(null)
+    val ddnsStatus: StateFlow<DdnsStatus?> = _ddnsStatus.asStateFlow()
+    private val _portMappingStatus = MutableStateFlow<PortMappingStatus?>(null)
+    val portMappingStatus: StateFlow<PortMappingStatus?> = _portMappingStatus.asStateFlow()
+    private val _lanNameStatus = MutableStateFlow<LanNameStatus?>(null)
+    val lanNameStatus: StateFlow<LanNameStatus?> = _lanNameStatus.asStateFlow()
+    private val _certificate = MutableStateFlow<CertificateInfo?>(null)
+    /** What has been chosen so far of a certificate that is not in a key store. */
+    private var certificateFiles = CertificateFiles()
+    private val _certificateImportStep = MutableStateFlow<CertificateImportStep?>(null)
+    val certificateImportStep: StateFlow<CertificateImportStep?> = _certificateImportStep.asStateFlow()
+    /** Null while TLS is off. */
+    val certificate: StateFlow<CertificateInfo?> = _certificate.asStateFlow()
+    private val _acmeStatus = MutableStateFlow<AcmeStatus?>(null)
+    val acmeStatus: StateFlow<AcmeStatus?> = _acmeStatus.asStateFlow()
+    private val _acmeSettings = MutableStateFlow<AcmeSettings?>(null)
+    /** What is stored about proving the domain name; null until it has been read. */
+    val acmeSettings: StateFlow<AcmeSettings?> = _acmeSettings.asStateFlow()
     private var shttpsApp: SHTTPSApp
     /**
      * Where a database created from this screen goes: the active profile's own folder, so that two
@@ -189,6 +258,21 @@ class HomeViewModel(
      * able to show its screen without being able to accept input for it.
      */
     private val remoteInputProvider: RemoteInputProvider? = RemoteInputProviders.get()
+
+    /**
+     * Whether screen sharing may be used: shipped by this build *and* not locked behind an edition
+     * license that has not been activated. The provider itself stays resolved either way, so that
+     * activating needs no restart - only this answer changes.
+     */
+    private val screenShareAvailable: Boolean
+        get() = screenCaptureProvider != null && EditionLicensing.isUnlocked
+
+    /** Same as [screenShareAvailable], for remote control. */
+    private val remoteControlAvailable: Boolean
+        get() = remoteInputProvider != null && EditionLicensing.isUnlocked
+
+    /** Whether the edition was unlocked the last time the license state was seen; null before that. */
+    private var editionWasUnlocked: Boolean? = null
 
     /**
      * The allowed-interfaces entries exactly as they are persisted in the config: each one is
@@ -236,6 +320,7 @@ class HomeViewModel(
             isScreenShareConfirmationEnabled = config.isScreenShareConfirmationEnabled(),
             screenShareSupported = screenCaptureProvider != null,
             remoteControlSupported = remoteInputProvider != null,
+            editionLocked = isEditionLocked(EditionLicensing.state.value),
             autostartManagedBySystem = DesktopExtensions.autostartManagedBySystem,
             closeAppToTray = config.closeToTray,
             redirectsDefined = config.redirectRules?.isNotEmpty() == true,
@@ -244,13 +329,19 @@ class HomeViewModel(
             shutdownTimeout = config.shutdownTimeout,
             customHeaders = config.customHeaders,
             defaultTextCharset = config.defaultTextCharset,
+            compressionEnabled = config.isCompressionEnabled(),
+            fileCacheMaxAgeSeconds = config.getFileCacheMaxAgeSeconds(),
+            fileCachePrivate = config.isFileCachePrivate(),
+            serverLimits = ServerLimit.entries.associateWith { config.getLimit(it) },
+            atomicUploads = config.isAtomicUploadsEnabled,
             selectedIPVersion = config.ipVersionToShow,
             selectedNetworkInterface = if (config.networkInterfaceToShowIpFrom != -1) NetworkInterface.getByIndex(config.networkInterfaceToShowIpFrom) else null,
             allowedNetworkInterfaces = loadAllowedNetworkInterfacesFromConfig(),
             verifyHost = config.verifyHost,
-            hostname = config.host,
             useTlsEncryption = config.useTLS,
             tlsCertPath = config.tlsCertPath,
+            acmeEnabled = config.isAcmeEnabled,
+            acmeTermsAccepted = config.isAcmeTermsAccepted,
             authMode = config.authMode,
             globalRateLimitPerMinute = config.globalRateLimit,
             rateLimiterTrustToIPHeaders = config.getRateLimiterTrustToIPHeaders(),
@@ -258,6 +349,7 @@ class HomeViewModel(
             whiteList = config.getWhiteList(),
             collapsedSections = config.collapsedSections,
         )
+        updateCertificate()
         viewModelScope.launch(Dispatchers.IO) {
             shttpsApp.initIO()
             if (config.isDatabaseEnabled) {
@@ -267,7 +359,9 @@ class HomeViewModel(
                     } ?: "Error"
                 )
             }
-            if (config.runningState && !shttpsApp.isServerRunning) {
+            //a login item is there to have the server up, whatever state it was left in - the idle
+            //shutdown timeout alone leaves it stopped after a quiet evening
+            if ((startedWithSystem || config.runningState) && !shttpsApp.isServerRunning) {
                 startServerSafely()
             }
 
@@ -298,6 +392,43 @@ class HomeViewModel(
         //Its own launch, deliberately: the block above ends on a collect that never returns, so
         //anything appended to it would never run.
         viewModelScope.launch(Dispatchers.IO) { checkForUpdatesIfNeeded() }
+
+        //activation happens on another screen as well, and a revocation found by the check below
+        //has to take the features away again - both arrive here
+        viewModelScope.launch {
+            EditionLicensing.state.collect { onEditionLicenseChanged(it) }
+        }
+        viewModelScope.launch {
+            if (EditionLicensing.verify() == VerificationResult.REVOKED) {
+                _uiState.value = _uiState.value.copy(licenseRevoked = true)
+            }
+        }
+    }
+
+    private fun isEditionLocked(license: EditionLicenseState): Boolean =
+        (screenCaptureProvider != null || remoteInputProvider != null) && !license.unlocked
+
+    /**
+     * Follows the license: shows or hides the activation offer, and when the edition goes from
+     * unlocked to locked (a revoked license) takes away what it had allowed, the same way
+     * [enforceDisabledFeatures] does for a build that never had it.
+     */
+    private fun onEditionLicenseChanged(license: EditionLicenseState) {
+        _uiState.value = _uiState.value.copy(editionLocked = isEditionLocked(license))
+        val wasUnlocked = editionWasUnlocked
+        editionWasUnlocked = license.unlocked
+        if (wasUnlocked != true || license.unlocked) return
+        logger.i("The edition license is no longer in force, switching its features off")
+        val screenWasShared = config.isScreenShareEnabled()
+        remoteInputProvider?.shutdown()
+        enforceDisabledFeatures()
+        //the stream route was registered when the server started, so only a restart removes it
+        if (screenWasShared) restartServerIfRunning()
+    }
+
+    /** The user has read the message about a revoked license. */
+    fun dismissLicenseRevoked() {
+        _uiState.value = _uiState.value.copy(licenseRevoked = false)
     }
 
     /**
@@ -440,6 +571,8 @@ class HomeViewModel(
             shttpsApp.callback = null
             SHTTPSApp.destroy()
 
+            //may contain a token of the previous profile
+            _acmeSettings.value = null
             config = newConfig
             //newDatabasesPath follows the registry, which is updated below, so the directory is
             //resolved from the profile being switched to
@@ -512,16 +645,51 @@ class HomeViewModel(
 
     }
 
+    override fun onDdnsStatusChanged() {
+        _ddnsStatus.value = shttpsApp.ddnsStatus
+    }
+
+    override fun onPortMappingStatusChanged() {
+        _portMappingStatus.value = shttpsApp.portMappingStatus
+    }
+
+    override fun onLanNameStatusChanged() {
+        _lanNameStatus.value = shttpsApp.lanNameStatus
+    }
+
+    override fun onAcmeStatusChanged() {
+        _acmeStatus.value = shttpsApp.acmeStatus
+    }
+
+    override fun onCertificateChanged() {
+        updateCertificate()
+    }
+
+    /** To be called when the settings of the domain name screen have been stored. */
+    fun applyDomainNameSettings(changes: Set<DomainNameSettings.Change>) {
+        viewModelScope.launch(Dispatchers.IO) { shttpsApp.onDomainNameSettingsChanged(changes) }
+        updateCertificate()//whether it is valid for the domain name
+    }
+
+    fun updateDdnsNow() {
+        shttpsApp.ddnsUpdater?.updateNow()
+    }
+
     override fun onServerStarted() {
         _uiState.value = _uiState.value.copy(serverRunning = true)
         config.runningState = true
         serverRunning.value = true
+        updateCertificate()//a start replaces an expired one
     }
 
     override fun onServerStopped() {
         _uiState.value = _uiState.value.copy(serverRunning = false)
         config.runningState = false
         serverRunning.value = false
+        _ddnsStatus.value = null
+        _portMappingStatus.value = null
+        _lanNameStatus.value = null
+        _acmeStatus.value = null
         //an open prompt would let a client onto a server that is not listening any more
         approvalController.onServerStopped()
         screenAccessController.onServerStopped()
@@ -658,11 +826,17 @@ class HomeViewModel(
             corsRulesDefined = config.corsRules?.isNotEmpty() == true,
             customHeaders = config.customHeaders,
             defaultTextCharset = config.defaultTextCharset,
+            compressionEnabled = config.isCompressionEnabled(),
+            fileCacheMaxAgeSeconds = config.getFileCacheMaxAgeSeconds(),
+            fileCachePrivate = config.isFileCachePrivate(),
+            serverLimits = ServerLimit.entries.associateWith { config.getLimit(it) },
+            atomicUploads = config.isAtomicUploadsEnabled,
             allowedNetworkInterfaces = loadAllowedNetworkInterfacesFromConfig(),
             verifyHost = config.verifyHost,
-            hostname = config.host,
             useTlsEncryption = config.useTLS,
             tlsCertPath = config.tlsCertPath,
+            acmeEnabled = config.isAcmeEnabled,
+            acmeTermsAccepted = config.isAcmeTermsAccepted,
             authMode = config.authMode,
             globalRateLimitPerMinute = config.globalRateLimit,
             rateLimiterTrustToIPHeaders = config.getRateLimiterTrustToIPHeaders(),
@@ -673,6 +847,7 @@ class HomeViewModel(
             shutdownTimeout = config.shutdownTimeout,
         )
         updateDisplayedIpAddressAndUrl()
+        updateCertificate()
     }
 
     fun refreshNetworkInterfaces() {
@@ -848,7 +1023,7 @@ class HomeViewModel(
     private suspend fun onDatabaseAttached(db: Database) {
         try {
             val status = withContext(Dispatchers.IO) {
-                DatabaseMigrator.runMigrations(db, false)
+                DatabaseMigrator.runMigrations(db, config.isStoreUsersInDatabase)
                 db.getStatus()
             }
             shttpsApp.database = db
@@ -1059,21 +1234,40 @@ class HomeViewModel(
         approvalController.applyWhiteList(mode, whiteList)
     }
 
-    fun updateVerifyHost(verifyHost: Boolean) {
-        config.verifyHost = verifyHost
-        _uiState.value = _uiState.value.copy(verifyHost = verifyHost)
-        restartServerIfRunning()
-    }
-
-    fun updateHostname(hostname: String?) {
-        config.host = hostname
-        _uiState.value = _uiState.value.copy(hostname = hostname)
-        restartServerIfRunning()
+    fun updateHostVerification(enabled: Boolean, names: String?) {
+        HostVerification.save(config, enabled, names)
+        _uiState.value = _uiState.value.copy(verifyHost = enabled)
+        viewModelScope.launch(Dispatchers.IO) { shttpsApp.onHostVerificationChanged() }
     }
 
     fun updateDefaultTextCharset(charset: String?) {
         config.setDefaultTextCharset(charset)
         _uiState.value = _uiState.value.copy(defaultTextCharset = charset)
+        restartServerIfRunning()
+    }
+
+    fun updateCompressionEnabled(checked: Boolean) {
+        config.setCompressionEnabled(checked)
+        _uiState.value = _uiState.value.copy(compressionEnabled = checked)
+        restartServerIfRunning()
+    }
+
+    /** Needs no restart: the file handler reads it per request. */
+    fun updateFileCaching(maxAgeSeconds: Int, onlyInBrowser: Boolean) {
+        config.setFileCacheMaxAgeSeconds(maxAgeSeconds)
+        config.setFileCachePrivate(onlyInBrowser)
+        _uiState.value = _uiState.value.copy(
+            fileCacheMaxAgeSeconds = config.getFileCacheMaxAgeSeconds(),
+            fileCachePrivate = onlyInBrowser
+        )
+    }
+
+    fun updateServerLimits(limits: Map<ServerLimit, Int>, atomicUploads: Boolean) {
+        val state = _uiState.value
+        if (limits == state.serverLimits && atomicUploads == state.atomicUploads) return
+        for ((limit, value) in limits) config.setLimit(limit, value)
+        config.isAtomicUploadsEnabled = atomicUploads
+        _uiState.value = _uiState.value.copy(serverLimits = limits, atomicUploads = atomicUploads)
         restartServerIfRunning()
     }
 
@@ -1087,7 +1281,126 @@ class HomeViewModel(
         }
         _uiState.value = _uiState.value.copy(useTlsEncryption = checked)
         updateDisplayedIpAddressAndUrl()
+        updateCertificate()
         restartServerIfRunning()
+    }
+
+    /** Shows the certificate the server uses, making it first if none is installed and there is none yet. */
+    private fun updateCertificate() {
+        val config = config
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = if (!config.useTLS) null else try {
+                findCertificate(config)?.let {
+                    CertificateInfo(
+                        fingerprint = it.fingerprint,
+                        validUntil = DateFormat.getDateInstance().format(it.certificate.notAfter),
+                        source = it.source,
+                        missingDomainName = it.getMissingDomainName(config)
+                    )
+                }
+            } catch (e: Exception) {
+                logger.e("Failed to get the certificate of the server", e)
+                null
+            }
+            //the profile may have been switched in the meantime
+            if (config === this@HomeViewModel.config) {
+                _certificate.value = info
+                val settings = AcmeSettings.load(config)
+                val shown = _acmeSettings.value
+                //a new object discards what the user is entering
+                if (shown == null || !settings.isSameAs(shown)) _acmeSettings.value = settings
+            }
+        }
+    }
+
+    /** Looking replaces an expired one, and then a running server must not go on with the old one. */
+    private fun findCertificate(config: AppConfig): ServerCertificate? {
+        val before = config.generatedTLSCert
+        val certificate = ServerCertificate.of(config)
+        if (!before.isNullOrEmpty() && before != config.generatedTLSCert && config === this.config) {
+            restartServerIfRunning()
+        }
+        return certificate
+    }
+
+    /** Writes the public part of the certificate, for clients that are to trust it. */
+    fun saveCertificate(target: File, onResult: (String?) -> Unit) {
+        val config = config
+        viewModelScope.launch(Dispatchers.IO) {
+            val errorMessage: String? = try {
+                target.writeText(checkNotNull(findCertificate(config)) { "No certificate" }.toPem())
+                null
+            } catch (e: Exception) {
+                logger.e("Failed to save the certificate", e)
+                e.message ?: e::class.java.simpleName
+            }
+            withContext(Dispatchers.Main) { onResult(errorMessage) }
+        }
+    }
+
+    /**
+     * Uses the certificate this app looks after itself, instead of one from a file.
+     *
+     * @param acme the one of Let's Encrypt rather than the self-signed one. This alone does not
+     * request anything, see [requestAcmeCertificate].
+     */
+    fun useOwnCertificate(acme: Boolean) {
+        val state = _uiState.value
+        if (state.tlsCertPath == null && state.acmeEnabled == acme) return
+        config.isAcmeEnabled = acme
+        if (state.tlsCertPath != null) {
+            config.setTLSCert(null)
+            config.tlsKeystorePassword = null
+            config.tlsKeyPassword = null
+        }
+        _uiState.value = _uiState.value.copy(tlsCertPath = null, acmeEnabled = acme)
+        //ends with onCertificateChanged(); a running server does not have to be restarted for this
+        val app = shttpsApp
+        viewModelScope.launch(Dispatchers.IO) { app.onCertificateSettingsChanged() }
+    }
+
+    /**
+     * Only to be called by someone who has agreed to the terms of Let's Encrypt.
+     *
+     * @param settings how to prove the domain name, if that is another way than before; checked
+     */
+    fun requestAcmeCertificate(settings: AcmeSettings?) {
+        val config = config
+        val app = shttpsApp
+        val firstTime = !config.isAcmeTermsAccepted
+        if (firstTime) {
+            config.isAcmeTermsAccepted = true
+            _uiState.value = _uiState.value.copy(acmeTermsAccepted = true)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (settings != null) {
+                settings.save(config)
+                if (config === this@HomeViewModel.config) _acmeSettings.value = AcmeSettings.load(config)
+                app.onAcmeSettingsChanged()
+                return@launch
+            }
+            val updater = app.acmeUpdater
+            //a new updater looks for itself whether a certificate is needed
+            if (updater == null || firstTime) app.onCertificateSettingsChanged() else updater.renewNow()
+        }
+    }
+
+    fun generateNewCertificate() {
+        val config = config
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                GeneratedCertificate.regenerate(config)
+            } catch (e: Exception) {
+                logger.e("Failed to create a self-signed certificate", e)
+                showMessageDialog(
+                    getString(Res.string.error),
+                    getString(Res.string.failed_to_generate_certificate, e.toString())
+                )
+                return@launch
+            }
+            updateCertificate()
+            if (config === this@HomeViewModel.config) restartServerIfRunning()
+        }
     }
 
     fun restartServerIfRunning() {
@@ -1106,6 +1419,87 @@ class HomeViewModel(
         }
     }
 
+    /**
+     * Looks into a file the user has chosen, and goes on with it unless it is a key store.
+     *
+     * @param continued the certificate or the key is in a file chosen before
+     * @return false for a key store, which is opened with [updateTlsCertPathAndPasswords]
+     */
+    suspend fun addCertificateFile(file: File, continued: Boolean): Boolean {
+        _certificateImportStep.value = null
+        if (!continued) certificateFiles = CertificateFiles()
+        val files = certificateFiles
+        try {
+            val isKeyStore = withContext(Dispatchers.IO) {
+                if (file.length() > MAX_CERTIFICATE_FILE_SIZE) throw IOException("${file.length()} B")
+                val content = file.readBytes()
+                if (!continued && !CertificateFiles.isSupported(content)) return@withContext true
+                files.add(content)
+                false
+            }
+            if (isKeyStore) return false
+        } catch (e: CertificateFiles.ImportException) {
+            showCertificateProblem(e.problem)
+            return true
+        } catch (e: IOException) {
+            logger.e("Failed to read the certificate file", e)
+            showCertificateProblem(CertificateFiles.Problem.UNREADABLE)
+            return true
+        }
+        when {
+            files.needsKey() -> _certificateImportStep.value = CertificateImportStep.KEY_FILE
+            files.needsCertificate() -> _certificateImportStep.value = CertificateImportStep.CERTIFICATE_FILE
+            files.needsPassword() -> _certificateImportStep.value = CertificateImportStep.KEY_PASSWORD
+            else -> finishCertificateImport(null)
+        }
+        return true
+    }
+
+    fun cancelCertificateImport() {
+        _certificateImportStep.value = null
+        certificateFiles = CertificateFiles()
+    }
+
+    /** @param keyPassword null if the key has none */
+    fun finishCertificateImport(keyPassword: String?) {
+        _certificateImportStep.value = null
+        val files = certificateFiles
+        val config = config
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val storePassword = CertificateFiles.createStorePassword()
+                    config.installConvertedTLSCert(files.toKeyStore(keyPassword, storePassword), storePassword)
+                }
+            } catch (e: CertificateFiles.ImportException) {
+                if (e.problem == CertificateFiles.Problem.WRONG_PASSWORD) {
+                    _certificateImportStep.value = CertificateImportStep.KEY_PASSWORD_AGAIN
+                } else {
+                    showCertificateProblem(e.problem)
+                }
+                return@launch
+            } catch (e: Exception) {
+                logger.e("Failed to install the certificate", e)
+                showMessageDialog(getString(Res.string.error), e.message ?: e::class.java.simpleName)
+                return@launch
+            }
+            cancelCertificateImport()//the key has no business in memory any longer
+            config.isAcmeEnabled = false//or it would come back when this one is removed
+            if (config !== this@HomeViewModel.config) return@launch
+            _uiState.value = _uiState.value.copy(tlsCertPath = config.tlsCertPath, acmeEnabled = false)
+            restartServerIfRunning()
+            updateCertificate()
+        }
+    }
+
+    private suspend fun showCertificateProblem(problem: CertificateFiles.Problem) {
+        showMessageDialog(getString(Res.string.error), getString(when (problem) {
+            CertificateFiles.Problem.UNSUPPORTED_KEY -> Res.string.certificate_error_unsupported_key
+            CertificateFiles.Problem.KEY_MISMATCH -> Res.string.certificate_error_key_mismatch
+            else -> Res.string.certificate_error_unreadable
+        }))
+    }
+
     fun updateTlsCertPathAndPasswords(file: PlatformFile, keystorePassword: String?, keyPassword: String?) {
         config.setTLSCert(file.absolutePath().toByteArray())
         config.tlsKeystorePassword = keystorePassword
@@ -1116,13 +1510,18 @@ class HomeViewModel(
             config.setTLSCert(null)
             config.tlsKeystorePassword = null
             config.tlsKeyPassword = null
+            //a certificate installed before is gone as well, so the server must not go on with it
+            _uiState.value = _uiState.value.copy(tlsCertPath = null)
+            restartServerIfRunning()
             viewModelScope.launch {
                 showMessageDialog(getString(Res.string.error), getString(Res.string.failed_to_load_tls_certificate))
             }
         } else {
-            _uiState.value = _uiState.value.copy(tlsCertPath = file.absolutePath())
+            config.isAcmeEnabled = false//or it would come back when this one is removed
+            _uiState.value = _uiState.value.copy(tlsCertPath = file.absolutePath(), acmeEnabled = false)
             restartServerIfRunning()
         }
+        updateCertificate()
     }
 
     fun updateAuthMode(mode: SHTTPSConfig.AuthMode) {
@@ -1201,18 +1600,19 @@ class HomeViewModel(
      * where it is actually read rather than only where it is edited.
      */
     private fun enforceDisabledFeatures() {
-        if (screenCaptureProvider == null && config.isScreenShareEnabled()) {
+        if (!screenShareAvailable && config.isScreenShareEnabled()) {
             //without this the file browser would offer a "Remote screen" entry leading to a
             //page that can never connect - the flag also arrives through an imported config
-            logger.i("Screen sharing is not available in this build, disabling it")
+            //and the same for a build whose edition license is not activated, or was revoked
+            logger.i("Screen sharing is not available in this build or edition, disabling it")
             config.setScreenShareEnabled(false)
             _uiState.value = _uiState.value.copy(isScreenShareEnabled = false)
         }
-        if (remoteInputProvider == null && config.isRemoteControlEnabled()) {
+        if (!remoteControlAvailable && config.isRemoteControlEnabled()) {
             //arrives the same two ways the screen sharing flag does - a config file shared with
             //another build installed alongside, or an imported configuration - and left alone it
             //would have the page offer a mouse and a keyboard nothing here can carry out
-            logger.i("Remote control is not available in this build, disabling it")
+            logger.i("Remote control is not available in this build or edition, disabling it")
             config.setRemoteControlEnabled(false)
             _uiState.value = _uiState.value.copy(isRemoteControlEnabled = false)
         }
@@ -1258,7 +1658,7 @@ class HomeViewModel(
      * is the one route that depends on code the open source build does not necessarily have.
      */
     override fun onRouterPrepared(router: Router, filesRequestHandlerMiddlewares: MutableList<Middleware>) {
-        if (!config.isScreenShareEnabled()) return
+        if (!config.isScreenShareEnabled() || !screenShareAvailable) return
         val source = screenCaptureProvider?.getOrCreate(config) ?: return
         //registered with the middlewares every route gets - authentication first of all - and
         //before that list is extended, because the router snapshots it at registration time
@@ -1270,7 +1670,7 @@ class HomeViewModel(
                 //does on Android: the user can switch remote control off while a client is
                 //connected, and the handler is expected to notice within one event
                 {
-                    if (config.isRemoteControlEnabled()) {
+                    if (config.isRemoteControlEnabled() && remoteControlAvailable) {
                         remoteInputProvider?.getOrCreate(config)
                     } else {
                         null

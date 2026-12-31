@@ -1,11 +1,18 @@
 package com.phlox.simpleserver.screens.logs
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.phlox.simpleserver.SHTTPSApp
+import com.phlox.simpleserver.ServerLimit
 import com.phlox.simpleserver.utils.ServerLogsCollector
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 data class LogsState(
     val logs: List<ServerLogsCollector.LogEntry> = emptyList(),
@@ -13,43 +20,69 @@ data class LogsState(
     val filter: String = "",
     val selectedEntry: ServerLogsCollector.LogEntry? = null,
     val isPaused: Boolean = false,
+    val isSwitchedOff: Boolean = false,
 )
 
 class LogsViewModel : ViewModel(), ServerLogsCollector.Listener {
     private val _uiState = MutableStateFlow(LogsState())
     val uiState: StateFlow<LogsState> = _uiState.asStateFlow()
 
-    private var shttpsApp: SHTTPSApp? = null
-    private lateinit var loggingMiddleware: ServerLogsCollector
+    @Volatile
+    private var collector: ServerLogsCollector? = null
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+
+    init {
+        viewModelScope.launch(Dispatchers.Default) {
+            for (change in changes) {
+                showCurrentLogs()
+                //under load once per interval, instead of filtering the whole log for every request
+                delay(REFRESH_INTERVAL_MS)
+            }
+        }
+    }
 
     fun initialize(shttpsApp: SHTTPSApp) {
-        this.shttpsApp = shttpsApp
-        this.loggingMiddleware = shttpsApp.logsCollector
+        attach(shttpsApp.logsCollector, shttpsApp.config.getLimit(ServerLimit.LOG_ENTRIES) == 0)
+    }
 
-        synchronized(loggingMiddleware.logs) {
-            val currentLogs = loggingMiddleware.logs.toList()
-            val filtered = filterLogs(currentLogs, _uiState.value.filter)
-            _uiState.value = _uiState.value.copy(
-                logs = currentLogs,
-                filteredLogs = filtered,
-                selectedEntry = _uiState.value.selectedEntry?.takeIf { filtered.contains(it) },
-            )
+    internal fun attach(collector: ServerLogsCollector, switchedOff: Boolean) {
+        this.collector = collector
+        _uiState.update { it.copy(isSwitchedOff = switchedOff) }
+        showCurrentLogs()
+        collector.listener = this
+    }
+
+    /**
+     * Always what the collector has rather than a list kept beside it, which would grow for as
+     * long as this screen is open. The selected entry stays even when the log has dropped it.
+     */
+    private fun showCurrentLogs() {
+        val collector = this.collector ?: return
+        _uiState.update {
+            if (it.isPaused) {
+                it
+            } else {
+                //read in here: an update that lost to clearLogs() is repeated and must not bring back
+                //what it had read before
+                val logs = collector.snapshot()
+                it.copy(logs = logs, filteredLogs = filterLogs(logs, it.filter))
+            }
         }
-
-        loggingMiddleware.listener = this
     }
 
     fun selectEntry(entry: ServerLogsCollector.LogEntry?) {
-        _uiState.value = _uiState.value.copy(selectedEntry = entry)
+        _uiState.update { it.copy(selectedEntry = entry) }
     }
 
     fun setFilter(filter: String) {
-        val filteredLogs = filterLogs(_uiState.value.logs, filter)
-        _uiState.value = _uiState.value.copy(
-            filter = filter,
-            filteredLogs = filteredLogs,
-            selectedEntry = _uiState.value.selectedEntry?.takeIf { filteredLogs.contains(it) },
-        )
+        _uiState.update {
+            val filteredLogs = filterLogs(it.logs, filter)
+            it.copy(
+                filter = filter,
+                filteredLogs = filteredLogs,
+                selectedEntry = it.selectedEntry?.takeIf { selected -> filteredLogs.contains(selected) },
+            )
+        }
     }
 
     private fun filterLogs(logs: List<ServerLogsCollector.LogEntry>, filter: String): List<ServerLogsCollector.LogEntry> {
@@ -72,61 +105,30 @@ class LogsViewModel : ViewModel(), ServerLogsCollector.Listener {
         }
     }
 
-    override fun onLogEntry(entry: ServerLogsCollector.LogEntry) {
-        if (_uiState.value.isPaused) {
-            return
+    override fun onLogEntry(entry: ServerLogsCollector.LogEntry, replaced: ServerLogsCollector.LogEntry?) {
+        if (replaced != null) {
+            _uiState.update { if (it.selectedEntry === replaced) it.copy(selectedEntry = entry) else it }
         }
-        val currentLogs = _uiState.value.logs.toMutableList()
-        currentLogs.add(0, entry)
-
-        val filteredLogs = if (_uiState.value.filter.isEmpty()) {
-            currentLogs
-        } else {
-            filterLogs(currentLogs, _uiState.value.filter)
-        }
-
-        _uiState.value = _uiState.value.copy(
-            logs = currentLogs,
-            filteredLogs = filteredLogs,
-            selectedEntry = _uiState.value.selectedEntry?.takeIf { filteredLogs.contains(it) },
-        )
+        changes.trySend(Unit)
     }
 
     fun togglePause() {
-        val current = _uiState.value
-        val newPaused = !current.isPaused
-        if (!newPaused && ::loggingMiddleware.isInitialized) {
-            synchronized(loggingMiddleware.logs) {
-                val currentLogs = loggingMiddleware.logs.toList()
-                val filtered = filterLogs(currentLogs, current.filter)
-                _uiState.value = current.copy(
-                    logs = currentLogs,
-                    filteredLogs = filtered,
-                    selectedEntry = current.selectedEntry?.takeIf { filtered.contains(it) },
-                    isPaused = false,
-                )
-            }
-        } else {
-            _uiState.value = current.copy(isPaused = newPaused)
-        }
+        _uiState.update { it.copy(isPaused = !it.isPaused) }
+        showCurrentLogs()
     }
 
     fun clearLogs() {
-        if (!::loggingMiddleware.isInitialized) {
-            return
-        }
-        loggingMiddleware.clear()
-        _uiState.value = _uiState.value.copy(
-            logs = emptyList(),
-            filteredLogs = emptyList(),
-            selectedEntry = null,
-        )
+        val collector = this.collector ?: return
+        collector.clear()
+        _uiState.update { it.copy(logs = emptyList(), filteredLogs = emptyList(), selectedEntry = null) }
     }
 
     override fun onCleared() {
         super.onCleared()
-        if (::loggingMiddleware.isInitialized) {
-            loggingMiddleware.listener = null
-        }
+        collector?.listener = null
+    }
+
+    private companion object {
+        const val REFRESH_INTERVAL_MS = 100L
     }
 }

@@ -98,7 +98,16 @@ compose.desktop {
                     //jdk.management carries com.sun.management.OperatingSystemMXBean, the only
                     //way to the machine's physical memory. Without it named here the jlinked
                     //image simply has no such class and the status page loses the RAM row
-                    "java.management", "jdk.management")
+                    "java.management", "jdk.management",
+                    //jdk.crypto.ec is the SunEC security provider, and without it every outgoing
+                    //HTTPS request from a packaged installer dies with a bare
+                    //"Received fatal alert: handshake_failure": no SunEC means no EC key exchange
+                    //groups and no EC certificates, which every modern server requires. It is a
+                    //service provider module, so jlink never pulls it in on its own - nothing on
+                    //the compile classpath mentions it. :run is unaffected, since it uses the whole
+                    //JDK, which is why this can only be found by testing an installer. Needed by
+                    //the update check (GitHubUpdateChecker) and by the PLUS license check
+                    "jdk.crypto.ec")
 
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb, TargetFormat.Rpm)
 

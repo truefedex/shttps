@@ -39,12 +39,12 @@ public class UtilsTest {
     public void copyStreamWithAmountStopsThere() throws IOException {
         ByteArrayInputStream input = in("0123456789");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Utils.copyStream(input, out, 4);
+        Utils.copyStream(input, out, 4L, 3);
         assertEquals("0123", out.toString("UTF-8"));
         assertEquals('4', input.read());
 
         ByteArrayOutputStream all = new ByteArrayOutputStream();
-        Utils.copyStream(in("abc"), all, 100);
+        Utils.copyStream(in("abc"), all, 100L, 8192);
         assertEquals("abc", all.toString("UTF-8"));
     }
 

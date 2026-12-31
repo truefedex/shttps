@@ -69,6 +69,10 @@ public class RawHttpClient implements Closeable {
         if (noBody || code / 100 == 1 || code == 204 || code == 304) {
             return response;
         }
+        if ("chunked".equalsIgnoreCase(response.header("transfer-encoding"))) {
+            response.body = readChunks();
+            return response;
+        }
         String contentLength = response.header("content-length");
         if (contentLength != null) {
             response.body = readExactly(Integer.parseInt(contentLength));
@@ -125,6 +129,25 @@ public class RawHttpClient implements Closeable {
             offset += count;
         }
         return body;
+    }
+
+    /** Fails if the last chunk never comes, as any client does. */
+    private byte[] readChunks() throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readLine();
+            if (sizeLine == null || sizeLine.isEmpty()) {
+                throw new IOException("No chunk size after " + body.size() + " body bytes");
+            }
+            int size = Integer.parseInt(sizeLine, 16);
+            body.write(readExactly(size));
+            if (!"".equals(readLine())) {
+                throw new IOException("No line break after a chunk of " + size + " bytes");
+            }
+            if (size == 0) {
+                return body.toByteArray();
+            }
+        }
     }
 
     private byte[] readToEnd() throws IOException {

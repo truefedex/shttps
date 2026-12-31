@@ -1,5 +1,7 @@
 package com.phlox.simpleserver.utils;
 
+import com.phlox.server.PlainHttpDetector;
+import com.phlox.server.ProtocolNegotiator;
 import com.phlox.server.utils.docfile.DocumentFile;
 
 import org.jetbrains.annotations.Nullable;
@@ -159,5 +161,18 @@ public interface SHTTPSPlatformUtils {
         public UnknownFormatException(String message) {
             super(message);
         }
+    }
+
+    /**
+     * How the server can answer the authority that validates a domain name through port 443, or null
+     * if that is not possible on this device.
+     */
+    default @Nullable ProtocolNegotiator getProtocolNegotiator() {
+        return ProtocolNegotiator.JDK;
+    }
+
+    /** How a server with TLS can tell clients that speak plain HTTP, or null if it cannot. */
+    default @Nullable PlainHttpDetector getPlainHttpDetector() {
+        return PlainHttpDetector.JDK;
     }
 }

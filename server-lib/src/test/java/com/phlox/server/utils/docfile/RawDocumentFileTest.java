@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.phlox.server.utils.Utils;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -20,8 +22,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 public class RawDocumentFileTest {
@@ -93,6 +98,42 @@ public class RawDocumentFileTest {
             out.write("xy".getBytes(StandardCharsets.UTF_8));
         }
         assertEquals(2, file.length());
+    }
+
+    @Test
+    public void listedChildrenReportTheSameAttributesAsResolvedOnes() {
+        DocumentFile dir = root.findFile("dir");
+        DocumentFile[] children = dir.listFiles();
+        assertEquals(2, children.length);
+        for (DocumentFile listed : children) {
+            DocumentFile resolved = dir.findFile(listed.getName());
+            assertTrue(listed.exists());
+            assertEquals(resolved.isDirectory(), listed.isDirectory());
+            assertEquals(resolved.isFile(), listed.isFile());
+            assertEquals(resolved.length(), listed.length());
+            assertEquals(resolved.lastModified(), listed.lastModified());
+            assertEquals(resolved.created(), listed.created());
+            assertEquals(resolved.getType(), listed.getType());
+        }
+    }
+
+    @Test
+    public void linkCheckHandsOverTheAttributesOfPlainEntriesOnly() throws IOException {
+        List<BasicFileAttributes> seen = new ArrayList<>();
+        assertFalse(Utils.isLinkOrSpecial(new File(tempDir, "dir/a.txt"), seen::add));
+        assertEquals(1, seen.size());
+        assertEquals(5, seen.get(0).size());
+        assertFalse(Utils.isLinkOrSpecial(new File(tempDir, "missing"), seen::add));
+        assertEquals(1, seen.size());
+
+        File link = new File(tempDir, "link");
+        try {
+            Files.createSymbolicLink(link.toPath(), new File(tempDir, "dir").toPath());
+        } catch (IOException | UnsupportedOperationException e) {
+            assumeTrue(false, "symbolic links are not available here: " + e);
+        }
+        assertTrue(Utils.isLinkOrSpecial(link, seen::add));
+        assertEquals(1, seen.size());
     }
 
     @Test

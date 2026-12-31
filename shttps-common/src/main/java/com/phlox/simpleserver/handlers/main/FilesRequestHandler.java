@@ -2,6 +2,7 @@ package com.phlox.simpleserver.handlers.main;
 
 import com.phlox.server.request.Request;
 import com.phlox.server.request.RequestContext;
+import com.phlox.server.responses.GzipEncoding;
 import com.phlox.server.responses.HTMLTemplateResponse;
 import com.phlox.server.responses.Response;
 import com.phlox.server.responses.StandardResponses;
@@ -9,6 +10,7 @@ import com.phlox.server.utils.Utils;
 import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.simpleserver.SHTTPSApp;
 import com.phlox.simpleserver.SHTTPSConfig;
+import com.phlox.simpleserver.ServerLimit;
 import com.phlox.simpleserver.auth.AuthManager;
 import com.phlox.simpleserver.auth.User;
 import com.phlox.simpleserver.auth.UserStore;
@@ -67,7 +69,8 @@ public class FilesRequestHandler extends StaticFileRequestHandler {
         mkColHelper = new WebDavMkColHelper(platformUtils, userStore, locks);
         deleteHelper = new WebDavDeleteHelper(platformUtils, userStore, locks);
         copyMoveHelper = new WebDavCopyMoveHelper(platformUtils, userStore, locks, config.isAtomicUploadsEnabled());
-        putHelper = new WebDavPutHelper(platformUtils, userStore, locks, config.isAtomicUploadsEnabled());
+        putHelper = new WebDavPutHelper(platformUtils, userStore, locks, config.isAtomicUploadsEnabled(),
+                config.getLimit(ServerLimit.TRANSFER_BUFFER_KB) * 1024);
         lockHelper = new WebDavLockHelper(platformUtils, userStore, locks);
 
         try (InputStream is = platformUtils.openAssetStream("file-browser.html")) {
@@ -179,7 +182,12 @@ public class FilesRequestHandler extends StaticFileRequestHandler {
             }});
 
             if (request.method.equals(Request.METHOD_HEAD)) {
-                return new Response(response.getContentType(), response.getContentLength(), null);
+                //the head of what GET would answer, and that one may go out compressed
+                Response encoded = config.isCompressionEnabled() ?
+                        GzipEncoding.apply(response, request) : response;
+                Response head = new Response(encoded.getContentType(), encoded.getContentLength(), null);
+                head.headers = encoded.headers;
+                return head;
             } else {
                 return response;
             }

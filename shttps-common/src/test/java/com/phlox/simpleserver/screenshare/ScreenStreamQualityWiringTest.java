@@ -1,8 +1,8 @@
 package com.phlox.simpleserver.screenshare;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.phlox.server.request.Request;
@@ -146,6 +146,18 @@ public class ScreenStreamQualityWiringTest {
             }
         }
         return null;
+    }
+
+    /**
+     * Fails if another frame of that type is on its way. The others are let through: they are sent
+     * by a thread of their own, and the pointer goes ahead of what is queued there.
+     */
+    private static void assertNoMore(RecordingSession session, String type, String message)
+            throws InterruptedException {
+        String text;
+        while ((text = session.texts.poll(300, TimeUnit.MILLISECONDS)) != null) {
+            assertFalse(text.contains("\"type\":\"" + type + "\""), message);
+        }
     }
 
     private static void awaitProfile(ChoosySource source, ScreenStreamQuality quality) throws Exception {
@@ -324,7 +336,7 @@ public class ScreenStreamQualityWiringTest {
 
         //the source repeats itself once a second for late joiners; that is not news to this one
         pump.onCursor(0.3f, 0.5f, "url(x)\";}", false);
-        assertNull(session.texts.poll(300, TimeUnit.MILLISECONDS), "the same report was sent twice");
+        assertNoMore(session, "cursor", "the same report was sent twice");
     }
 
     /** Android today, and any source written before there was a choice. */
@@ -337,6 +349,6 @@ public class ScreenStreamQualityWiringTest {
 
         assertTrue(source.profiles.isEmpty());
         assertNotNull(nextOfType(session, "control"));
-        assertNull(session.texts.poll(300, TimeUnit.MILLISECONDS), "no stream frame may follow");
+        assertNoMore(session, "stream", "no stream frame may follow");
     }
 }

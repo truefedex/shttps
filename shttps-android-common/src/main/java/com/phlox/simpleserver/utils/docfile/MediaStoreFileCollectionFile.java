@@ -5,6 +5,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
+import android.mtp.MtpConstants;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -24,6 +25,9 @@ import java.util.Objects;
 
 public class MediaStoreFileCollectionFile extends DocumentFile {
     public static final String MEDIASTORE_FILES_DUMMY_URI = "mediastore://";
+    //MediaStore has rows for folders as well; FileColumns.FORMAT is hidden, though it can be queried
+    private static final String COLUMN_FORMAT = "format";
+    private static final int FORMAT_DIRECTORY = MtpConstants.FORMAT_ASSOCIATION;
     private final Context context;
     private final Uri uri;
     private String name;
@@ -31,6 +35,7 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
     private long length;
     private long lastModified;
     private long created;
+    //of a directory its own path as directoryPath() makes it, of a file that of its folder
     private final String relativePath;
 
     //temporary virtual directories for file upload
@@ -49,7 +54,38 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
         this.context = context;
         this.uri = uri;
         this.name = name;
-        this.relativePath = relativePath;
+        this.relativePath = directoryPath(relativePath);
+    }
+
+    /** @return the path as MediaStore writes it, like {@code Documents/sub/}; "/" for the root */
+    public static String directoryPath(String path) {
+        StringBuilder result = new StringBuilder();
+        if (path != null) {
+            for (String part : path.split("/")) {
+                if (!part.isEmpty()) result.append(part).append('/');
+            }
+        }
+        return result.length() == 0 ? "/" : result.toString();
+    }
+
+    /**
+     * @param directory as {@link #directoryPath} makes it
+     * @param path      RELATIVE_PATH of a file anywhere in the collection
+     * @return name of the folder directly in {@code directory} that the file is in, or null if
+     * the file is in {@code directory} itself or somewhere else
+     */
+    public static String subdirectoryOnPath(String directory, String path) {
+        if (path == null) return null;
+        String base = "/".equals(directory) ? "" : directory;
+        String full = directoryPath(path);
+        if ("/".equals(full) || full.length() <= base.length()
+                || !full.regionMatches(true, 0, base, 0, base.length())) return null;
+        return full.substring(base.length(), full.indexOf('/', base.length()));
+    }
+
+    /** What the paths of the children start with. */
+    private String childPrefix() {
+        return isRoot() ? "" : relativePath;
     }
 
     /**
@@ -145,7 +181,7 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
                     temporaryVirtualDirectories.put(relativePath, subdirs);
                 }
             }
-            return new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, displayName), displayName, relativePath + "/" + displayName);
+            return new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, displayName), displayName, relativePath + displayName);
         }
         return null;
     }
@@ -226,34 +262,57 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
         if (isDirectory()) {
             ContentResolver contentResolver = context.getContentResolver();
             String[] filesProjection = new String[]{
-                    MediaStore.Files.FileColumns._ID
+                    MediaStore.Files.FileColumns._ID,
+                    MediaStore.Files.FileColumns.RELATIVE_PATH,
+                    MediaStore.Files.FileColumns.DISPLAY_NAME,
+                    COLUMN_FORMAT
             };
-            String selection = MediaStore.Files.FileColumns.RELATIVE_PATH + " LIKE ?";
-            String[] selectionArgs = new String[]{relativePath + "%"};
+            int lastSlashIndex = relativePath.lastIndexOf('/', relativePath.length() - 2);
+            String parentPath = lastSlashIndex != -1 ? relativePath.substring(0, lastSlashIndex + 1) : "/";
+            //what is inside, and the row of the folder itself
+            String selection = MediaStore.Files.FileColumns.RELATIVE_PATH + " LIKE ? OR (" +
+                    MediaStore.Files.FileColumns.RELATIVE_PATH + " = ? AND " +
+                    MediaStore.Files.FileColumns.DISPLAY_NAME + " = ?)";
+            String[] selectionArgs = new String[]{relativePath + "%", parentPath, name};
+            //the deepest folders first, as only an empty one can be deleted
+            String sortOrder = "length(" + MediaStore.Files.FileColumns.RELATIVE_PATH + ") DESC";
             ArrayList<Uri> uris = new ArrayList<>();
+            ArrayList<Uri> folderUris = new ArrayList<>();
             try (Cursor cursor = contentResolver.query(
                     MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
                     filesProjection,
                     selection,
                     selectionArgs,
-                    null
+                    sortOrder
             )) {
                 if (cursor != null) {
                     while (cursor.moveToNext()) {
+                        boolean folder = cursor.getInt(cursor.getColumnIndexOrThrow(COLUMN_FORMAT)) == FORMAT_DIRECTORY;
+                        //to LIKE an underscore in the name of this folder is any character
+                        String path = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.RELATIVE_PATH));
+                        if (folder) path += cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)) + "/";
+                        if (path == null || !path.regionMatches(true, 0, relativePath, 0, relativePath.length())) continue;
                         long id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID));
                         Uri fileUri = Uri.withAppendedPath(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL), Long.toString(id));
-                        uris.add(fileUri);
+                        (folder ? folderUris : uris).add(fileUri);
                     }
                 }
             }
             for (Uri fileUri : uris) {
                 contentResolver.delete(fileUri, null, null);
             }
+            for (Uri folderUri : folderUris) {
+                try {
+                    contentResolver.delete(folderUri, null, null);
+                } catch (RuntimeException e) {
+                    //the system may keep an empty folder this application did not make
+                    e.printStackTrace();
+                }
+            }
             //also delete temporary virtual directory
-            int lastSlashIndex = relativePath.lastIndexOf('/');
             if (lastSlashIndex != -1) {
-                String parentPath = relativePath.substring(0, lastSlashIndex);
                 synchronized (temporaryVirtualDirectories) {
+                    temporaryVirtualDirectories.keySet().removeIf(path -> path.startsWith(relativePath));
                     if (temporaryVirtualDirectories.containsKey(parentPath)) {
                         List<String> subdirs = temporaryVirtualDirectories.get(parentPath);
                         assert subdirs != null;
@@ -304,18 +363,10 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
             };
 
             Bundle queryArgs = new Bundle();
-            String currentPath = uri.getPath() != null ? uri.getPath() : "";
-            if (currentPath.startsWith("/")) {
-                currentPath = currentPath.substring(1);
-            }
-            if (!currentPath.isEmpty()) {
+            if (!isRoot()) {
                 //limit to subdirectories
                 queryArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION, MediaStore.Files.FileColumns.RELATIVE_PATH + " LIKE ?");
-                String relativePath = currentPath + "/%";
-                if (relativePath.startsWith("/")) {
-                    relativePath = relativePath.substring(1);
-                }
-                queryArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, new String[]{relativePath});
+                queryArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, new String[]{relativePath + "%"});
             }
             queryArgs.putStringArray(ContentResolver.QUERY_ARG_GROUP_COLUMNS, new String[]{MediaStore.Files.FileColumns.RELATIVE_PATH});
             queryArgs.putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, new String[]{MediaStore.Files.FileColumns.RELATIVE_PATH});
@@ -328,19 +379,12 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
                     null
             )) {
                 if (cursor != null) {
-                    String[] currentPathParts = currentPath.isEmpty() ? new String[0] : currentPath.split("/");
                     int relativePathColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.RELATIVE_PATH);
                     while (cursor.moveToNext()) {
-                        String path = cursor.getString(relativePathColumn);
-                        if (path != null && !path.isEmpty()) {
-                            String[] parts = path.split("/");
-                            if (parts.length > currentPathParts.length) {
-                                String subdir = parts[currentPathParts.length];
-                                if (!subdirs.contains(subdir)) {
-                                    subdirs.add(subdir);
-                                    files.add(new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, subdir), subdir, path));
-                                }
-                            }
+                        String subdir = subdirectoryOnPath(relativePath, cursor.getString(relativePathColumn));
+                        if (subdir != null && !subdirs.contains(subdir)) {
+                            subdirs.add(subdir);
+                            files.add(new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, subdir), subdir, childPrefix() + subdir));
                         }
                     }
                 }
@@ -356,10 +400,10 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
             }
             //also if temporary virtual directories are not available in subdirs list - add them
             synchronized (temporaryVirtualDirectories) {
-                if (temporaryVirtualDirectories.containsKey(currentPath + "/")) {
-                    for (String subdir : Objects.requireNonNull(temporaryVirtualDirectories.get(currentPath + "/"))) {
+                if (temporaryVirtualDirectories.containsKey(relativePath)) {
+                    for (String subdir : Objects.requireNonNull(temporaryVirtualDirectories.get(relativePath))) {
                         if (!subdirs.contains(subdir)) {
-                            files.add(new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, subdir), subdir, currentPath + "/" + subdir));
+                            files.add(new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(uri, subdir), subdir, childPrefix() + subdir));
                         }
                     }
                 }
@@ -374,12 +418,13 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
                     MediaStore.Files.FileColumns.SIZE,
                     MediaStore.Files.FileColumns.DATE_MODIFIED,
                     MediaStore.Files.FileColumns.DATE_ADDED,
-                    MediaStore.Files.FileColumns.RELATIVE_PATH
+                    MediaStore.Files.FileColumns.RELATIVE_PATH,
+                    COLUMN_FORMAT
             };
 
             String sortOrder = MediaStore.Files.FileColumns.DATE_MODIFIED + " DESC";
             String selection = MediaStore.Files.FileColumns.RELATIVE_PATH + " = ?";
-            String[] selectionArgs = new String[]{currentPath + "/"};
+            String[] selectionArgs = new String[]{relativePath};
 
             try (Cursor cursor = contentResolver.query(
                     collection,
@@ -396,10 +441,19 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
                     int lastModifiedColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED);
                     int createdColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED);
                     int relativePathColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.RELATIVE_PATH);
+                    int formatColumn = cursor.getColumnIndexOrThrow(COLUMN_FORMAT);
                     while (cursor.moveToNext()) {
+                        String name = cursor.getString(nameColumn);
+                        if (cursor.getInt(formatColumn) == FORMAT_DIRECTORY) {
+                            //without files in it, a folder was not among the paths above
+                            if (name != null && !subdirs.contains(name)) {
+                                subdirs.add(name);
+                                files.add(new MediaStoreFileCollectionFile(context, this, Uri.withAppendedPath(this.uri, name), name, childPrefix() + name));
+                            }
+                            continue;
+                        }
                         long id = cursor.getLong(idColumn);
                         Uri uri = Uri.withAppendedPath(collection, Long.toString(id));
-                        String name = cursor.getString(nameColumn);
                         String type = cursor.getString(typeColumn);
                         long length = cursor.getLong(lengthColumn);
                         long lastModified = mediaStoreEpochSecondsToMillis(cursor.getLong(lastModifiedColumn));
@@ -412,6 +466,15 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
             return files.toArray(new DocumentFile[0]);
         }
         return null;
+    }
+
+    /**
+     * Android 10 throws at every rename through the Files collection ("Movement ... not allowed"),
+     * and deleting a document through it leaves the file on the disk, so a copy is no way out.
+     */
+    @Override
+    public boolean canRenameChildren() {
+        return Build.VERSION.SDK_INT > Build.VERSION_CODES.Q;
     }
 
     @Override
@@ -502,21 +565,11 @@ public class MediaStoreFileCollectionFile extends DocumentFile {
         if (!isDirectory() || !(directOrIndirectChild instanceof MediaStoreFileCollectionFile)) {
             return null;
         }
-        String basePath = relativePath;
-        String filePath = ((MediaStoreFileCollectionFile) directOrIndirectChild).getRelativePath();
-        if (!basePath.endsWith("/")) {
-            basePath += "/";
-        }
-        if (basePath.startsWith("/")) {
-            basePath = basePath.substring(1);
-        }
-        if (filePath.startsWith("/")) {
-            filePath = filePath.substring(1);
-        }
-        if (filePath.startsWith(basePath)) {
-            return filePath.substring(basePath.length());
-        }
-        return null;
+        MediaStoreFileCollectionFile child = (MediaStoreFileCollectionFile) directOrIndirectChild;
+        String basePath = childPrefix();
+        String childPath = child.childPrefix();
+        if (!child.isDirectory()) childPath += child.name;
+        return childPath.startsWith(basePath) ? childPath.substring(basePath.length()) : null;
     }
 
     public String getRelativePath() {

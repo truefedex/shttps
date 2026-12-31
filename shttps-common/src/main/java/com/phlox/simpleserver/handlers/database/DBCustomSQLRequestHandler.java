@@ -36,7 +36,13 @@ public class DBCustomSQLRequestHandler extends BaseDBRequestHandler {
         if (!request.method.equals(Request.METHOD_POST)) {
             return StandardResponses.METHOD_NOT_ALLOWED(new String[]{Request.METHOD_POST});
         }
-        context.requestBodyReader.readRequestBody(request);
+        //a form would be taken apart while it is read, and the SQL can not be put together again from
+        //its fields. It is also what curl -d sends unless told otherwise
+        boolean isForm = Request.CONTENT_TYPE_URL_ENCODED_FORM.equals(request.contentType) ||
+                Request.CONTENT_TYPE_MULTIPART_FORM.equals(request.contentType);
+        if (!isForm) {
+            context.requestBodyReader.readRequestBody(request);
+        }
 
         Database database = currentDatabase();
         if (database == null) {
@@ -52,7 +58,12 @@ public class DBCustomSQLRequestHandler extends BaseDBRequestHandler {
             int offset = parseInt(request.queryParams.get("offset"), 0, "offset");
             boolean includeColumnNames = Boolean.parseBoolean(request.queryParams.get("includeNames"));
 
-            String sql = new String(request.body.asBytes(), StandardCharsets.UTF_8);
+            if (isForm) {
+                throw DBOperationException.badRequest(
+                        "Send the SQL itself as the request body, with Content-Type: text/plain, not as a form");
+            }
+            //there is no body at all if the client sent none; the operation refuses that like an empty one
+            String sql = request.body == null ? null : new String(request.body.asBytes(), StandardCharsets.UTF_8);
             TableData result = runInTransaction(database,
                     new CustomSqlOperation(config, authManager, new CustomSqlOperation.Params(sql)), user);
             if (result == null) {

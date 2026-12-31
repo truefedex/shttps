@@ -1,5 +1,6 @@
 package com.phlox.server.request;
 
+import com.phlox.server.utils.BufferedScannerInputStream;
 import com.phlox.server.utils.HTTPUtils;
 import com.phlox.server.utils.SHTTPSLoggerProxy;
 import com.phlox.server.utils.ScannerInputStream;
@@ -16,7 +17,7 @@ import java.util.Map;
 
 public class DefaultRequestBodyReader implements RequestBodyReader {
     public static final String DEFAULT_CHARSET_NAME = "UTF-8";
-    /** A url-encoded form is parsed in memory, so it is capped like any other in-memory body. */
+    /** A url-encoded form is parsed in memory, so it is capped like any other in-memory body. The default. */
     public static final int MAX_URL_ENCODED_FORM_SIZE = DefaultRequestBodyConsumer.MAX_MULTIPART_DATA_SIZE;
     public static final int MAX_MULTIPART_PARTS = 1000;
     public static final int MAX_MULTIPART_HEADER_LINE_LENGTH = 8 * 1024;
@@ -25,26 +26,43 @@ public class DefaultRequestBodyReader implements RequestBodyReader {
 
     static final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(DefaultRequestBodyReader.class);
 
+    private final int maxInMemoryBodySize;
+    private final int transferBufferSize;
+
+    public DefaultRequestBodyReader() {
+        this(DefaultRequestBodyConsumer.MAX_MULTIPART_DATA_SIZE, Utils.DEFAULT_BUFFER_SIZE);
+    }
+
+    /**
+     * @param maxInMemoryBodySize for bodies nobody supplied a consumer for, and for url-encoded forms
+     * @param transferBufferSize how much of a raw body or of a multipart part is handed to its
+     *                           consumer at a time
+     */
+    public DefaultRequestBodyReader(int maxInMemoryBodySize, int transferBufferSize) {
+        this.maxInMemoryBodySize = maxInMemoryBodySize;
+        this.transferBufferSize = transferBufferSize;
+    }
+
     @Override
     public void readRequestBody(Request request, RequestBodyConsumer customRequestBodyConsumer) throws Exception {
-        RequestBodyConsumer requestBodyConsumer = customRequestBodyConsumer != null ? customRequestBodyConsumer : new DefaultRequestBodyConsumer();
+        RequestBodyConsumer requestBodyConsumer = customRequestBodyConsumer != null ? customRequestBodyConsumer : new DefaultRequestBodyConsumer(maxInMemoryBodySize);
         BodyInputStream body = request.bodyStream;
         if (body == null || body.isFullyConsumed()) {
             return;
         }
         if (Request.CONTENT_TYPE_MULTIPART_FORM.equals(request.contentType)) {
-            loadMultipartFormData(request, new ScannerInputStream(body), requestBodyConsumer);
+            loadMultipartFormData(request, new BufferedScannerInputStream(body, transferBufferSize), requestBodyConsumer);
         } else if (Request.CONTENT_TYPE_URL_ENCODED_FORM.equals(request.contentType)) {
             loadURLEncodedFormData(request, body);
         } else {
             try (OutputStream os = requestBodyConsumer.prepareBinaryOutputForRequestBodyData(request)) {
-                Utils.copyStream(body, os);
+                Utils.copyStream(body, os, transferBufferSize);
             }
         }
     }
 
     private void loadURLEncodedFormData(Request request, InputStream body) throws IOException {
-        ByteArrayOutputStream baos = new SizeLimitedByteArrayOutputStream(MAX_URL_ENCODED_FORM_SIZE);
+        ByteArrayOutputStream baos = new SizeLimitedByteArrayOutputStream(maxInMemoryBodySize);
         Utils.copyStream(body, baos);
         String data = baos.toString(DEFAULT_CHARSET_NAME);
         HTTPUtils.decodeURLEncodedNameValuePairs(data, request.urlEncodedPostParams);

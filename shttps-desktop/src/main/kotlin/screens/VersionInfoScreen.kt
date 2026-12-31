@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.Switch
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,8 +38,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phlox.simpleserver.AppConfig
 import com.phlox.simpleserver.buildconfig.BuildConfig
+import com.phlox.simpleserver.dialogs.ActivatePlusDialog
 import com.phlox.simpleserver.dialogs.UpdateAvailableDialog
 import com.phlox.simpleserver.ext.DesktopExtensions
+import com.phlox.simpleserver.licensing.EditionLicenseButtons
+import com.phlox.simpleserver.licensing.EditionLicenseState
+import com.phlox.simpleserver.licensing.EditionLicensing
 import com.phlox.simpleserver.updates.GitHubUpdateChecker
 import com.phlox.simpleserver.updates.LatestRelease
 import com.phlox.simpleserver.shttps_desktop.generated.resources.Res
@@ -57,6 +62,7 @@ fun VersionInfoScreen(
     onNavigateToAttributions: () -> Unit
 ) {
     val scrollState = rememberScrollState()
+    val license by EditionLicensing.state.collectAsState()
 
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -125,6 +131,12 @@ fun VersionInfoScreen(
                     InfoRow(stringResource(Res.string.label_os_version), System.getProperty("os.version") ?: stringResource(Res.string.unknown))
                     InfoRow(stringResource(Res.string.label_os_architecture), System.getProperty("os.arch") ?: stringResource(Res.string.unknown))
                 }
+            }
+
+            //only in a build whose own features are locked behind a license, mirroring the
+            //"Plus: Activated / Not activated" line and the activation button of the Android app
+            if (license.present) {
+                LicenseCard(license)
             }
 
             // Additional information card
@@ -316,7 +328,9 @@ private fun UpdatesCard(config: AppConfig) {
         UpdateAvailableDialog(
             release = release,
             onDownload = {
-                openUrlInBrowser(release.releaseUrl)
+                //see DesktopExtension.updateDownloadPageUrl: the version comes from the release,
+                //the page it is downloaded from may be this build's own
+                openUrlInBrowser(DesktopExtensions.updateDownloadPageUrl ?: release.releaseUrl)
                 found = null
             },
             //offered here too, so a user who came looking can silence a release they do not want
@@ -327,6 +341,40 @@ private fun UpdatesCard(config: AppConfig) {
             },
             onDismiss = { found = null }
         )
+    }
+}
+
+@Composable
+private fun LicenseCard(license: EditionLicenseState) {
+    var showActivateDialog by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = 4.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = stringResource(Res.string.plus_card_title),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colors.secondaryVariant
+            )
+            InfoRow(
+                stringResource(Res.string.label_plus_status),
+                stringResource(if (license.activated) Res.string.plus_activated else Res.string.plus_not_activated)
+            )
+            license.licensedTo?.let {
+                InfoRow(stringResource(Res.string.label_licensed_to), it)
+            }
+            if (!license.activated) {
+                EditionLicenseButtons(onActivate = { showActivateDialog = true })
+            }
+        }
+    }
+    if (showActivateDialog) {
+        ActivatePlusDialog(onDismiss = { showActivateDialog = false })
     }
 }
 

@@ -117,7 +117,8 @@ fun main(args: Array<String>) {
     }
 
     //An explicit config path still means what it always did: this one file, no profile management.
-    val explicitConfigPath = args.firstOrNull()
+    val launchArguments = LaunchArguments.parse(args)
+    val explicitConfigPath = launchArguments.configPath
     val legacyConfigFile =
         DesktopStorageLayout.configFile(appSettingsDir, DesktopStorageLayout.MAIN_PROFILE_ID)
 
@@ -157,7 +158,7 @@ fun main(args: Array<String>) {
             logger.e("Can't create config file at $explicitConfigPath")
             return
         }
-        AppNavigation(config, explicitDir, profiles = null)
+        AppNavigation(config, explicitDir, profiles = null, launchArguments.startedWithSystem)
         return
     }
 
@@ -181,7 +182,7 @@ fun main(args: Array<String>) {
         }
     }
 
-    AppNavigation(config, appSettingsDir, profiles)
+    AppNavigation(config, appSettingsDir, profiles, launchArguments.startedWithSystem)
 }
 
 /**
@@ -248,9 +249,10 @@ fun AppNavigation(
     config: AppConfig,
     appSettingsDir: File,
     profiles: ConfigProfiles?,
+    startedWithSystem: Boolean,
 ) {
     application {
-        AppContent(this, config, appSettingsDir, profiles)
+        AppContent(this, config, appSettingsDir, profiles, startedWithSystem)
     }
 }
 
@@ -266,6 +268,8 @@ fun ApplicationScope.AppContent(
     //null when an explicit config path was given on the command line: that mode is one file by
     //definition, so there is nothing to switch between
     profiles: ConfigProfiles?,
+    //see LaunchArguments.startedWithSystem
+    startedWithSystem: Boolean,
 ) {
     val navController = rememberNavController()
 
@@ -276,15 +280,15 @@ fun ApplicationScope.AppContent(
     val closeToTray = remember { mutableStateOf(config.closeToTray) }
 
     //A packaged build starts with the system through a startup task declared in its manifest, which
-    //the auto launch library knows nothing about - isStartedViaAutostart() is simply always false
-    //there, and nothing distinguishes that launch from the user clicking the icon.
+    //the auto launch library knows nothing about - startedWithSystem is simply always false there,
+    //and nothing distinguishes that launch from the user clicking the icon.
     //
     //So "close to tray is on" stands in for "was auto-started". The cost is that a manual launch
     //also comes up in the tray rather than on screen; that is the milder failure, because the tray
     //icon is always created and launching a second time restores the window through
     //SingleInstanceManager, whereas guessing the other way would show an unwanted window at logon.
     val isWindowHiddenInitially = closeToTray.value &&
-            (DesktopExtensions.autostartManagedBySystem || autoLaunch.isStartedViaAutostart())
+            (DesktopExtensions.autostartManagedBySystem || startedWithSystem)
     val isVisible = remember { mutableStateOf(!isWindowHiddenInitially) }
 
     val scope = rememberCoroutineScope()
@@ -389,6 +393,7 @@ fun ApplicationScope.AppContent(
                     config = config,
                     appSettingsDir = appSettingsDir,
                     profiles = profiles,
+                    startedWithSystem = startedWithSystem,
                     onHideAppToTrayValueChange = {
                         if (config.closeToTray != closeToTray.value) {
                             closeToTray.value = config.closeToTray

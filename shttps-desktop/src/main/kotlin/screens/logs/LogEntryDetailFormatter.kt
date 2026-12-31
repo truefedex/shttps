@@ -61,7 +61,20 @@ fun rememberLogEntryDetailLabels(): LogEntryDetailLabels {
  */
 object LogEntryDetailFormatter {
 
-    fun format(entry: ServerLogsCollector.LogEntry, labels: LogEntryDetailLabels): String {
+    /** With the bodies cut to what a text on the screen can show. */
+    fun formatForDisplay(entry: ServerLogsCollector.LogEntry, labels: LogEntryDetailLabels): String =
+        format(
+            entry, labels,
+            ServerLogsCollector.shortenForDisplay(entry.requestBodyText),
+            ServerLogsCollector.shortenForDisplay(entry.responseBodyText),
+        )
+
+    fun format(
+        entry: ServerLogsCollector.LogEntry,
+        labels: LogEntryDetailLabels,
+        requestBody: String? = entry.requestBodyText,
+        responseBody: String? = entry.responseBodyText,
+    ): String {
         val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
         return buildString(512) {
             appendLine(labels.timing)
@@ -84,9 +97,9 @@ object LogEntryDetailFormatter {
             appendHeaderLines(entry.requestHeaders)
             appendLine()
 
-            if (!entry.requestBodyText.isNullOrEmpty()) {
+            if (!requestBody.isNullOrEmpty()) {
                 appendLine(labels.requestBody)
-                appendLine(entry.requestBodyText)
+                appendLine(requestBody)
                 appendLine()
             } else if (entry.requestBodyNote != null) {
                 appendLine(labels.requestBody)
@@ -98,10 +111,10 @@ object LogEntryDetailFormatter {
             append(entry.responseCode).append(' ').appendLine(entry.responsePhrase ?: "")
             appendHeaderLines(entry.responseHeaders)
 
-            if (!entry.responseBodyText.isNullOrEmpty()) {
+            if (!responseBody.isNullOrEmpty()) {
                 appendLine()
                 appendLine(labels.responseBody)
-                appendLine(entry.responseBodyText)
+                appendLine(responseBody)
             } else if (entry.responseBodyNote != null) {
                 appendLine()
                 appendLine(labels.responseBody)

@@ -28,15 +28,20 @@ import java.util.Map;
 
 public class WebDavPutHelper extends WebDavHelpersBase {
     private final boolean atomicUploads;
+    private final int bufferSize;
 
     public WebDavPutHelper(SHTTPSPlatformUtils platform, UserStore userStore, LockManager locks) {
-        this(platform, userStore, locks, false);
+        this(platform, userStore, locks, false, com.phlox.server.utils.Utils.DEFAULT_BUFFER_SIZE);
     }
 
-    /** @param atomicUploads {@code SHTTPSConfig.isAtomicUploadsEnabled()} */
+    /**
+     * @param atomicUploads {@code SHTTPSConfig.isAtomicUploadsEnabled()}
+     * @param bufferSize {@code ServerLimit.TRANSFER_BUFFER_KB} in bytes
+     */
     public WebDavPutHelper(SHTTPSPlatformUtils platform, UserStore userStore, LockManager locks,
-                           boolean atomicUploads) {
+                           boolean atomicUploads, int bufferSize) {
         super(platform, userStore, locks);
+        this.bufferSize = bufferSize;
         this.atomicUploads = atomicUploads;
     }
 
@@ -82,8 +87,9 @@ public class WebDavPutHelper extends WebDavHelpersBase {
 
         long fileSize = request.contentLength;
         StorageQuota quota = new StorageQuota(user, userStore);
+        boolean atomic = atomicUploads && parent.canRenameChildren();
         //staged, the old file stays on disk next to the new one until the commit
-        if (!quota.hasSpaceFor(parent, fileSize, atomicUploads ? 0 : previousSize)) {
+        if (!quota.hasSpaceFor(parent, fileSize, atomic ? 0 : previousSize)) {
             return new Response(507, "Insufficient Storage");
         }
 
@@ -99,7 +105,7 @@ public class WebDavPutHelper extends WebDavHelpersBase {
         //actual uploading. With atomic_uploads the bytes land in a sibling that replaces the
         //destination only in finish(), after the body has been read to its end
         WebDavUploadRequestDataConsumer consumer = new WebDavUploadRequestDataConsumer(quota, parent,
-                fileName, type, existed ? target : null, previousSize, atomicUploads);
+                fileName, type, existed ? target : null, previousSize, atomic, bufferSize);
         try {
             context.requestBodyReader.readRequestBody(request, consumer);
             consumer.finish(request.contentLength);
@@ -131,12 +137,13 @@ public class WebDavPutHelper extends WebDavHelpersBase {
         private final @Nullable DocumentFile existing;
         private final long previousSize;
         private final boolean atomic;
+        private final int bufferSize;
         private @Nullable StagedUpload staged;
         private @Nullable ProgressOutputStream direct;
 
         public WebDavUploadRequestDataConsumer(StorageQuota quota, DocumentFile dir, String fileName,
                                                String mime, @Nullable DocumentFile existing,
-                                               long previousSize, boolean atomic) {
+                                               long previousSize, boolean atomic, int bufferSize) {
             this.quota = quota;
             this.dir = dir;
             this.fileName = fileName;
@@ -144,6 +151,7 @@ public class WebDavPutHelper extends WebDavHelpersBase {
             this.existing = existing;
             this.previousSize = previousSize;
             this.atomic = atomic;
+            this.bufferSize = bufferSize;
         }
 
         @Override
@@ -154,7 +162,7 @@ public class WebDavPutHelper extends WebDavHelpersBase {
         @Override
         public OutputStream prepareBinaryOutputForRequestBodyData(Request request) throws Exception {
             if (atomic) {
-                staged = StagedUpload.open(dir, mime, fileName, existing, quota, request.contentLength,
+                staged = StagedUpload.open(dir, mime, fileName, existing, quota, request.contentLength, bufferSize,
                         msg -> new DavException(507, msg),
                         file -> SHTTPSApp.getInstance().platformUtils.openOutputStream(file.getUri()));
                 return staged.stream();
@@ -166,7 +174,7 @@ public class WebDavPutHelper extends WebDavHelpersBase {
                     1024 * 1024,//trigger callback to check available storage each 1 Mb,
                     quota.newWriteListener(dir, target, request.contentLength, previousSize,
                             msg -> new DavException(507, msg)));
-            return new BufferedOutputStream(direct);
+            return new BufferedOutputStream(direct, bufferSize);
         }
 
         /**

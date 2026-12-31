@@ -15,10 +15,11 @@ import java.util.ServiceLoader
  *
  * Two rules keep this boundary cheap to implement against:
  *
- * 1. **Only JDK types in the signatures below.** This module declares every dependency of its own
- *    as `implementation`, so none of Compose, kotlinx or server-lib is on the compile classpath of
- *    a module that merely depends on us. A `String?` costs an implementor nothing; a `@Composable`
- *    or a `SHTTPSConfig` would force them to re-declare those dependencies.
+ * 1. **Only JDK types, and types declared in this package, in the signatures below.** This module
+ *    declares every dependency of its own as `implementation`, so none of Compose, kotlinx or
+ *    server-lib is on the compile classpath of a module that merely depends on us. A `String?` or
+ *    an [EditionLicense] costs an implementor nothing; a `@Composable` or a `SHTTPSConfig` would
+ *    force them to re-declare those dependencies.
  * 2. **Everything is optional.** Every member has a default, so adding a new one never breaks an
  *    existing implementation.
  */
@@ -80,6 +81,27 @@ interface DesktopExtension {
      * is the situation of the open source build the user downloaded from the releases page.
      */
     val updateChecksSupported: Boolean? get() = null
+
+    /**
+     * Where the update prompt's "Download" button sends the user, when that is not the GitHub
+     * release page the check itself found.
+     *
+     * For a build that is published somewhere else - the project's own site, say - the GitHub
+     * release holds the right *version number* while its artifacts are a different product, so
+     * the announcement is right and only the destination has to be replaced.
+     *
+     * Null (the default) sends the user to the release the check found, which is where the open
+     * source build's own installers are.
+     */
+    val updateDownloadPageUrl: String? get() = null
+
+    /**
+     * The license this build's own features are locked behind, if any - see [EditionLicense].
+     *
+     * Null (the default) means there is nothing to unlock: everything the build carries is usable,
+     * which is the case of the open source build and of a build paid for in an application store.
+     */
+    val editionLicense: EditionLicense? get() = null
 }
 
 /**
@@ -121,6 +143,17 @@ object DesktopExtensions {
     //has nothing else that would ever tell its user a new version exists
     val updateChecksSupported: Boolean
         get() = extensions.firstNotNullOfOrNull { it.updateChecksSupported } ?: true
+
+    /**
+     * See [DesktopExtension.updateDownloadPageUrl]. Null means "the release page the check found",
+     * which only the caller holding a [com.phlox.simpleserver.updates.LatestRelease] knows.
+     */
+    val updateDownloadPageUrl: String?
+        get() = extensions.firstNotNullOfOrNull { it.updateDownloadPageUrl }
+
+    /** See [DesktopExtension.editionLicense]; use it through [com.phlox.simpleserver.licensing.EditionLicensing]. */
+    val editionLicense: EditionLicense?
+        get() = extensions.firstNotNullOfOrNull { it.editionLicense }
 
     /**
      * Every attributions resource on the classpath, ours first.

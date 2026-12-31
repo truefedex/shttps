@@ -89,6 +89,15 @@ public abstract class DocumentFile {
         }
         return null;
     }
+
+    /**
+     * Whether {@link #renameTo} can work for the files of this directory at all. Where it cannot,
+     * nothing may be written under a temporary name first.
+     */
+    public boolean canRenameChildren() {
+        return true;
+    }
+
     public abstract boolean renameTo(String displayName);
 
     public abstract boolean copyTo(DocumentFile destDir);

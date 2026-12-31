@@ -222,11 +222,65 @@ public class DatabaseServerSmokeTest {
         assertEquals("{\"offset\":0,\"limit\":100,\"data\":[[\"custom_sql_value\"]]}", response.body());
     }
 
+    @Test
+    void testCustomSqlWithoutARawBodyIsABadRequest() throws Exception {
+        //the last one is not even a valid form
+        for (String sql : new String[]{"SELECT 1", "SELECT 1 WHERE 1=1", "SELECT 1 WHERE 'a'='%zz'"}) {
+            HttpResponse<String> form = postQuery("application/x-www-form-urlencoded; charset=utf-8", sql);
+            assertEquals(400, form.statusCode(), form.body());
+            assertTrue(form.body().contains("text/plain"), form.body());
+        }
+
+        HttpResponse<String> multipart = postQuery("multipart/form-data; boundary=b",
+                "--b\r\nContent-Disposition: form-data; name=\"sql\"\r\n\r\nSELECT 1\r\n--b--\r\n");
+        assertEquals(400, multipart.statusCode(), multipart.body());
+        assertTrue(multipart.body().contains("text/plain"), multipart.body());
+
+        HttpResponse<String> empty = postQuery("text/plain", "");
+        assertEquals(400, empty.statusCode(), empty.body());
+        assertTrue(empty.body().contains("SQL query is empty"), empty.body());
+
+        //the type does not have to be text/plain, or named at all
+        assertEquals(200, postQuery(null, "SELECT 1").statusCode());
+        assertEquals(200, postQuery("application/sql", "SELECT 1").statusCode());
+    }
+
+    private HttpResponse<String> postQuery(String contentType, String body) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(testConfig.getServerUrl() + "/api/db/query"))
+                .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (contentType != null) {
+            builder.header("Content-Type", contentType);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     /**
      * A result bigger than the pipe buffer of the response streamer can not be generated before
      * the request handler returns, so the rows are read well after the enclosing transaction
      * completed. Reading them must still work and must not truncate the result.
      */
+    @Test
+    void testRowsAreStreamedCompressed() throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(testConfig.getServerUrl() + "/api/db/query?limit=10000"))
+                .header("Content-Type", "text/plain")
+                .POST(HttpRequest.BodyPublishers.ofString("WITH RECURSIVE c(x) AS " +
+                        "(SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5000) SELECT x, 'row ' || x FROM c"));
+        HttpResponse<byte[]> plain = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals("chunked", plain.headers().firstValue("Transfer-Encoding").orElse(null));
+        assertTrue(plain.headers().firstValue("Content-Encoding").isEmpty());
+
+        HttpResponse<byte[]> gzipped = httpClient.send(builder.header("Accept-Encoding", "gzip").build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals("gzip", gzipped.headers().firstValue("Content-Encoding").orElse(null));
+        assertTrue(gzipped.body().length < plain.body().length / 2);
+        byte[] unpacked = new java.util.zip.GZIPInputStream(
+                new java.io.ByteArrayInputStream(gzipped.body())).readAllBytes();
+        assertArrayEquals(plain.body(), unpacked);
+        assertTrue(new String(unpacked, StandardCharsets.UTF_8).endsWith("[5000,\"row 5000\"]]}"));
+    }
+
     @Test
     void testCustomSqlLargeResultIsNotTruncated() throws Exception {
         int rowsCount = 500;

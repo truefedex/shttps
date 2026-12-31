@@ -156,7 +156,7 @@ public class WebDavCopyMoveHelper extends WebDavHelpersBase {
     private Response commitCopyOrMove(DocumentFile src, String srcPath, DestInfo d, StorageQuota quota,
                                       boolean move, boolean shallow) throws Exception {
         boolean destExisted = d.destFile != null && d.destFile.exists();
-        boolean stage = destExisted && atomicOverwrite;
+        boolean stage = destExisted && atomicOverwrite && d.destParent.canRenameChildren();
         if (destExisted && !stage) {
             if (!move && !(src.isDirectory() && shallow)
                     && !quota.hasSpaceFor(d.destParent, StorageQuota.sizeOf(src), StorageQuota.sizeOf(d.destFile))) {

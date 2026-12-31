@@ -8,6 +8,7 @@ import com.phlox.server.platform.Base64;
 import com.phlox.server.utils.SHTTPSLoggerProxy;
 import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.simpleserver.middleware.intentsenders.IntentSender;
+import com.phlox.simpleserver.tls.CertificateFiles;
 import com.phlox.simpleserver.utils.KeyStoreCrypt;
 import com.phlox.simpleserver.utils.SHTTPSPlatformUtils;
 import com.phlox.simpleserver.utils.docfile.MediaStoreFileCollectionFile;
@@ -17,7 +18,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.security.KeyStore;
 import java.util.ArrayList;
@@ -81,9 +81,12 @@ public class SHTTPSConfigAndroid implements SHTTPSConfig {
         if (encoded == null) return null;
         try {
             byte[] cert = Base64.decode(encoded);
-            KeyStore ks = KeyStore.getInstance("PKCS12");
-            ks.load(new ByteArrayInputStream(cert), getTLSKeystorePassword().toCharArray());
-            return ks;
+            String storePassword = getTLSKeystorePassword();
+            if (storePassword == null) return null;
+            String keyPassword = getTLSKeyPassword();
+            //a backup of a desktop may bring a file that this version of Android cannot open itself
+            return CertificateFiles.openKeyStore(cert, storePassword,
+                    keyPassword == null || keyPassword.isEmpty() ? storePassword : keyPassword);
         } catch (Exception e) {
             logger.e("Failed to get TLS cert", e);
             return null;

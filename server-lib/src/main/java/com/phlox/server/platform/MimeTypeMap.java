@@ -289,6 +289,7 @@ public class MimeTypeMap {
         "text/html", "html",
         "text/h323", "323",
         "text/iuls", "uls",
+        "text/markdown", "md",
         "text/mathml", "mml",
         // add it first so it will be the default for ExtensionFromMimeType
         "text/plain", "txt",
@@ -319,6 +320,9 @@ public class MimeTypeMap {
         "text/x-haskell", "hs",
         "text/x-java", "java",
         "text/x-literate-haskell", "lhs",
+        //not text/plain: an upload is created with its type, and MediaStore, which does not know the
+        //extension, would make "app.log.txt" of it
+        "text/x-log", "log",
         "text/x-moc", "moc",
         "text/x-pascal", "p",
         "text/x-pascal", "pas",

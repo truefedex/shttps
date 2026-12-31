@@ -4,6 +4,7 @@ import com.phlox.server.handlers.RequestHandler;
 import com.phlox.server.platform.MimeTypeMap;
 import com.phlox.server.request.Request;
 import com.phlox.server.request.RequestContext;
+import com.phlox.server.responses.GzipEncoding;
 import com.phlox.server.responses.Response;
 import com.phlox.server.responses.StandardResponses;
 import com.phlox.server.utils.HTTPUtils;
@@ -19,13 +20,34 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.zip.Deflater;
 
 public class StaticAssetsRequestHandler implements RequestHandler {
     /** What a bundled page writes where the build token belongs, e.g. {@code common.js?v={{v}}}. */
     private static final String VERSION_PLACEHOLDER = "{{v}}";
-    /** Only a guard on the initial buffer size - a bundled page is kilobytes, not megabytes. */
+    /**
+     * A guard on the initial buffer size and on what is compressed and kept in memory - a bundled
+     * page is kilobytes, not megabytes.
+     */
     private static final int MAX_PAGE_SIZE = 1024 * 1024;
+
+    /**
+     * How many compressed assets are kept. Above the number of text files we bundle, and a bound at
+     * all because the key comes from the request and one file may answer to several spellings.
+     */
+    private static final int MAX_COMPRESSED_ASSETS = 64;
+
+    /** By asset path, least recently used first. Goes away with the handler when the server stops. */
+    private final Map<String, CompressedAsset> compressedAssets =
+            new LinkedHashMap<>(MAX_COMPRESSED_ASSETS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CompressedAsset> eldest) {
+                    return size() > MAX_COMPRESSED_ASSETS;
+                }
+            };
 
     private final String baseAssetsPath;
     private final String baseRequestPath;
@@ -76,12 +98,6 @@ public class StaticAssetsRequestHandler implements RequestHandler {
         if (page != null) {
             assetSize = page.length;
         }
-        String etag = assetETag(assetSize, assetLastModified, version);
-        if (isNotModified(request, etag, assetLastModified)) {
-            Response notModified = StandardResponses.NOT_MODIFIED();
-            addCacheHeaders(notModified, etag, assetLastModified);
-            return notModified;
-        }
         String type = "application/octet-stream";
 
         String extension = null;
@@ -104,18 +120,81 @@ public class StaticAssetsRequestHandler implements RequestHandler {
             type += "; charset=" + charset;
         }
 
+        String etag = assetETag(assetSize, assetLastModified, version);
+        boolean compressible = config.isCompressionEnabled() && GzipEncoding.isCompressible(type) &&
+                assetSize >= GzipEncoding.MIN_SIZE && assetSize <= MAX_PAGE_SIZE;
+        byte[] compressed = null;
+        if (compressible && GzipEncoding.isAcceptedBy(request)) {
+            compressed = compressedAsset(destPath, page, assetSize, etag);
+            if (compressed != null) {
+                //the two variants are different bytes, so a strong validator has to differ too
+                etag = etag.substring(0, etag.length() - 1) + "-gzip\"";
+                assetSize = compressed.length;
+            }
+        }
+
+        if (isNotModified(request, etag, assetLastModified)) {
+            Response notModified = StandardResponses.NOT_MODIFIED();
+            addCacheHeaders(notModified, etag, assetLastModified, compressible);
+            return notModified;
+        }
+
         Response response;
         if (isHead) {
             response = new Response(type, assetSize, null);
+        } else if (compressed != null) {
+            response = new Response(type, assetSize, new ByteArrayInputStream(compressed));
         } else if (page != null) {
             response = new Response(type, assetSize, new ByteArrayInputStream(page));
         } else {
             response = new Response(type, assetSize, new BufferedInputStream(platformUtils.openAssetStream(destPath)));
         }
 
-        addCacheHeaders(response, etag, assetLastModified);
+        if (compressed != null) {
+            response.headers.put(Response.HEADER_CONTENT_ENCODING, GzipEncoding.GZIP);
+        }
+        addCacheHeaders(response, etag, assetLastModified, compressible);
 
         return response;
+    }
+
+    private static final class CompressedAsset {
+        /** The validator of the uncompressed asset this was made from. */
+        final String etag;
+        /** Null for an asset that does not get any smaller. */
+        final byte[] data;
+
+        CompressedAsset(String etag, byte[] data) {
+            this.etag = etag;
+            this.data = data;
+        }
+    }
+
+    /**
+     * The gzipped asset. The bundled files never change while the app runs, so each is compressed
+     * once, and thoroughly, instead of on every request; all of them together take less than 100 KB.
+     *
+     * @param page the content of the asset if it is a page, which is not sent as it is stored
+     * @param etag the validator of the uncompressed asset
+     * @return null if compressing it saves nothing
+     */
+    private byte[] compressedAsset(String path, byte[] page, long assetSize, String etag) throws IOException {
+        synchronized (compressedAssets) {
+            CompressedAsset cached = compressedAssets.get(path);
+            if (cached != null && cached.etag.equals(etag)) {
+                return cached.data;
+            }
+        }
+        //outside the lock: two first requests at once do the same work twice, which is harmless
+        byte[] raw = page != null ? page : readAll(platformUtils.openAssetStream(path), assetSize);
+        byte[] data = GzipEncoding.compress(new ByteArrayInputStream(raw), Deflater.DEFAULT_COMPRESSION);
+        if (data.length >= raw.length) {
+            data = null;
+        }
+        synchronized (compressedAssets) {
+            compressedAssets.put(path, new CompressedAsset(etag, data));
+        }
+        return data;
     }
 
     /**
@@ -143,22 +222,26 @@ public class StaticAssetsRequestHandler implements RequestHandler {
      * @return the page with the token filled in, or null if the asset could not be read
      */
     private static byte[] stampVersion(InputStream stream, long assetSize, String version) throws IOException {
-        byte[] raw;
-        try (InputStream in = stream) {
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream(
-                    assetSize > 0 && assetSize < MAX_PAGE_SIZE ? (int) assetSize : 8192);
-            byte[] chunk = new byte[8192];
-            int read;
-            while ((read = in.read(chunk)) != -1) {
-                buffer.write(chunk, 0, read);
-            }
-            raw = buffer.toByteArray();
-        }
+        byte[] raw = readAll(stream, assetSize);
         String page = new String(raw, StandardCharsets.UTF_8);
         if (!page.contains(VERSION_PLACEHOLDER)) {
             return raw;
         }
         return page.replace(VERSION_PLACEHOLDER, version).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Reads the stream to its end and closes it. {@code expectedSize} is only a hint. */
+    private static byte[] readAll(InputStream stream, long expectedSize) throws IOException {
+        try (InputStream in = stream) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream(
+                    expectedSize > 0 && expectedSize < MAX_PAGE_SIZE ? (int) expectedSize : 8192);
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = in.read(chunk)) != -1) {
+                buffer.write(chunk, 0, read);
+            }
+            return buffer.toByteArray();
+        }
     }
 
     private static boolean isNotModified(Request request, String etag, long assetLastModified) {
@@ -205,9 +288,13 @@ public class StaticAssetsRequestHandler implements RequestHandler {
      * file: the menu button that no longer has the handler the current page expects, say. A LAN
      * file server has no reason to trade that away for one saved round trip per file.
      */
-    private static void addCacheHeaders(Response response, String etag, long assetLastModified) {
+    private static void addCacheHeaders(Response response, String etag, long assetLastModified,
+                                        boolean variesByEncoding) {
         response.headers.add(Response.HEADER_ETAG, etag);
         response.headers.add(Response.HEADER_CACHE_CONTROL, "no-cache");
+        if (variesByEncoding) {
+            GzipEncoding.addVary(response.headers);
+        }
         if (assetLastModified > 0) {
             response.headers.add(Response.HEADER_LAST_MODIFIED,
                     HTTPUtils.getHTTPDateFormat().format(new Date(assetLastModified)));

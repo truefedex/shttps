@@ -4,6 +4,7 @@ let selectedFiles = [];
 let lastSelectedElement = null;
 let currentPath = decodeURIComponent(window.location.pathname);
 let currentSearchQuery = null;
+let loadedSort = null;//the sort of the listing in files, null before the first one
 let allowEditing = false;
 
 let resizeTimer;
@@ -48,10 +49,27 @@ function getDefaultViewMode() {
   return document.getElementById("radioGrid") != null ? "grid" : "list";
 }
 
+/** What the list is really shown as: a small screen only has the plain list. */
+function getEffectiveViewMode() {
+  return smallScreen ? "list" : getViewMode();
+}
+
+/** The order the server is asked for, which goes with the way the list is shown. */
+function getEffectiveSort() {
+  switch (getEffectiveViewMode()) {
+    case "grid":
+      return { sort: "gallery", sortReversed: false };
+    case "table":
+      return { sort: localStorage.sort || "default", sortReversed: localStorage.sortReversed == "true" };
+    default:
+      return { sort: "default", sortReversed: false };
+  }
+}
+
 function renderFileList() {
   let container = document.getElementById("files-container");
   container.innerHTML = "";
-  let viewMode = smallScreen ? "list" : getViewMode();
+  let viewMode = getEffectiveViewMode();
   let availableWidth = window.innerWidth - 20;//- page padding
   let itemsMarging = 5;
   //table is one item per row, the other modes fit as many as their minimal size allows
@@ -175,6 +193,9 @@ function appendGridCardContent(a, file, path) {
     let fileExt = file.name.includes(".") ? file.name.split('.').pop().toLowerCase() : "";
     if (THUMBNAIL_EXTENSIONS.includes(fileExt)) {
       let thumbnail = document.createElement("img");
+      //only what is scrolled to is asked for: the server makes each thumbnail on request, and a
+      //folder full of them would also hold up the listing of the next one. Must precede src
+      thumbnail.loading = "lazy";
       thumbnail.src = "/api/file/thumbnail?path=" + encodeURIComponent(path);
       thumbnail.classList.add("grid-file-thumbnail");
       thumbnail.addEventListener('error', function (e) {
@@ -486,7 +507,14 @@ function updateScreenSizeAvareUI() {
   let viewModeElement = document.getElementById("view-mode");
   if (viewModeElement.style.display == neededViewModeElementDisplayMode) return;
   viewModeElement.style.display = neededViewModeElementDisplayMode;
-  renderFileList();
+  let neededSort = getEffectiveSort();
+  if (loadedSort != null &&
+      (loadedSort.sort != neededSort.sort || loadedSort.sortReversed != neededSort.sortReversed)) {
+    //e.g. a phone turned to landscape: the grid it now has room for comes in another order
+    loadPath(currentPath, currentSearchQuery);
+  } else {
+    renderFileList();
+  }
 }
 
 async function onNewFolderClick() {
@@ -623,15 +651,8 @@ async function loadPath(directoryPath, searchQuery = null) {
   currentPath = directoryPath;
   currentSearchQuery = searchQuery;
   updateSearchButtonState();
-  let viewMode = getViewMode();
-  let sort = "default";
-  let sortReversed = false;
-  if (viewMode == "grid") {
-    sort = "gallery";
-  } else if (viewMode == "table") {
-    sort = localStorage.sort ? localStorage.sort : "default";
-    sortReversed = localStorage.sortReversed == "true";
-  }
+  loadedSort = getEffectiveSort();
+  let { sort, sortReversed } = loadedSort;
   document.getElementById("path").innerText = directoryPath;
   document.getElementById("loader").style.visibility = "visible";
   if (window.history.state == null || window.history.state.path != directoryPath) {

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.phlox.server.utils.PayloadTooLargeException;
 import com.phlox.server.utils.ScannerInputStream;
 
 import org.junit.jupiter.api.Test;
@@ -136,5 +137,28 @@ public class RequestLimitsTest {
                 () -> new DefaultRequestBodyReader().readRequestBody(request));
         assertEquals("Multipart body exceeds the limit of " + DefaultRequestBodyConsumer.MAX_MULTIPART_TOTAL_SIZE + " bytes",
                 e.getMessage());
+    }
+
+    @Test
+    public void limitOfTheReaderReplacesTheDefault() throws Exception {
+        DefaultRequestBodyReader reader = new DefaultRequestBodyReader(100, 8192);
+        reader.readRequestBody(bodyRequest("text/plain", new byte[100]));
+        reader.readRequestBody(bodyRequest(Request.CONTENT_TYPE_URL_ENCODED_FORM,
+                ("a=" + repeat('x', 98)).getBytes(StandardCharsets.US_ASCII)));
+        assertThrows(PayloadTooLargeException.class,
+                () -> reader.readRequestBody(bodyRequest("text/plain", new byte[101])));
+        assertThrows(PayloadTooLargeException.class,
+                () -> reader.readRequestBody(bodyRequest(Request.CONTENT_TYPE_URL_ENCODED_FORM,
+                        ("a=" + repeat('x', 99)).getBytes(StandardCharsets.US_ASCII))));
+
+        //four parts of 90 fit one by one, but not into the 320 all parts may have together
+        StringBuilder body = new StringBuilder("--B\r\n");
+        for (int i = 0; i < 4; i++) {
+            body.append("Content-Disposition: form-data; name=\"f\"\r\n\r\n").append(repeat('x', 90)).append("\r\n--B\r\n");
+        }
+        Request request = bodyRequest(Request.CONTENT_TYPE_MULTIPART_FORM, body.toString().getBytes(StandardCharsets.US_ASCII));
+        request.boundary = "B";
+        assertEquals("Multipart body exceeds the limit of 320 bytes",
+                assertThrows(PayloadTooLargeException.class, () -> reader.readRequestBody(request)).getMessage());
     }
 }

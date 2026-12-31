@@ -17,6 +17,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class SimpleProcessLauncher extends ExternalProcessLauncher {
     private final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(getClass());
@@ -51,19 +52,7 @@ public class SimpleProcessLauncher extends ExternalProcessLauncher {
             logger.stackTrace(e);
             return StandardResponses.INTERNAL_SERVER_ERROR(e.getMessage());
         }
-        if (executionTimeout != null && executionTimeout > 0) {
-            final Process p = process;
-            Thread timeoutThread = new Thread(() -> {
-                try {
-                    Thread.sleep(executionTimeout);
-                    destroyProcessForcibly(p);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "SimpleProcess-ProcessTimeout");
-            timeoutThread.setDaemon(true);
-            timeoutThread.start();
-        }
+        AtomicBoolean timedOut = startTimeoutThread(process, executionTimeout, "SimpleProcess-ProcessTimeout");
         InputStream processInput = process.getInputStream();
         OutputStream processOutput = process.getOutputStream();
 
@@ -93,7 +82,7 @@ public class SimpleProcessLauncher extends ExternalProcessLauncher {
 
         // For simple processes, output is raw (no headers to parse)
         // Stream the output directly
-        ProcessDataStreamer dataStreamer = new ProcessDataStreamer(process, processInput);
+        ProcessDataStreamer dataStreamer = new ProcessDataStreamer(process, processInput, timedOut);
         dataStreamer.startDataGenerationThread();
         Response response = new Response(dataStreamer.getInputStream());
         // Set content type from Accept header if not already specified

@@ -80,6 +80,8 @@ public class Main implements Callable<Integer> {
         if (version != null) {
             app.serverVersionInfo = new SHTTPSApp.ServerVersionInfo("SHTTPS", version);
         }
+        //there is no screen here to look at it on
+        app.requestLogEnabled = false;
         app.initIO();
         try {
             app.startServer();

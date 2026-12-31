@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.phlox.server.handlers.router.Router;
@@ -21,7 +22,10 @@ import com.phlox.server.utils.Utils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.Socket;
@@ -166,12 +170,12 @@ public class SimpleHttpServerTest {
     }
 
     @Test
-    public void bodyOfUnknownLengthIsDelimitedByClosing() throws Exception {
+    public void bodyWithoutALengthGetsOneIfItIsInMemory() throws Exception {
         try (TestServer server = new TestServer(router()).start();
              RawHttpClient client = server.connect()) {
             RawHttpClient.Response response = client.get("/stream");
-            assertNull(response.header("Content-Length"));
-            assertEquals("close", response.header("Connection"));
+            assertEquals("13", response.header("Content-Length"));
+            assertEquals("Keep-Alive", response.header("Connection"));
             assertEquals("streamed body", response.bodyText());
         }
     }
@@ -195,10 +199,14 @@ public class SimpleHttpServerTest {
     @Test
     public void hostNameCheckAcceptsTheHostWithAnyPort() throws Exception {
         TestServer server = new TestServer(router());
-        server.server.hostName = "example.com";
+        server.server.hostVerifier = new HostVerifier(Collections.singleton("example.com"));
         try (TestServer ignored = server.start()) {
             try (RawHttpClient client = server.connect()) {
                 client.send("GET / HTTP/1.1\r\nHost: EXAMPLE.com:8080\r\n\r\n");
+                assertEquals(200, client.readResponse().code);
+            }
+            try (RawHttpClient client = server.connect()) {
+                client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
                 assertEquals(200, client.readResponse().code);
             }
             try (RawHttpClient client = server.connect()) {
@@ -324,19 +332,6 @@ public class SimpleHttpServerTest {
     }
 
     @Test
-    public void hostHeaderMatching() {
-        assertTrue(SimpleHttpServer.isRequestForHost("example.com", "example.com"));
-        assertTrue(SimpleHttpServer.isRequestForHost("example.com", "Example.COM:8443"));
-        assertTrue(SimpleHttpServer.isRequestForHost("::1", "[::1]:8080"));
-        assertTrue(SimpleHttpServer.isRequestForHost("[::1]", "[::1]"));
-        assertTrue(SimpleHttpServer.isRequestForHost("fe80::1", "[FE80::1]"));
-        assertFalse(SimpleHttpServer.isRequestForHost("example.com", "example.com.evil.org"));
-        assertFalse(SimpleHttpServer.isRequestForHost("example.com", null));
-        assertFalse(SimpleHttpServer.isRequestForHost("::1", "[::1"));
-        assertFalse(SimpleHttpServer.isRequestForHost("::1", "::1"));
-    }
-
-    @Test
     public void handlerCanAskToCloseTheConnection() throws Exception {
         Router router = router();
         router.addRoute("/bye", Collections.singleton(Request.METHOD_GET), (context, request) -> {
@@ -355,19 +350,54 @@ public class SimpleHttpServerTest {
 
     @Test
     public void closingConnectionOverridesTheHandlersConnectionHeader() throws Exception {
+        byte[] longBody = new byte[20_000];
         Router router = router();
         router.addRoute("/stream-keep", Collections.singleton(Request.METHOD_GET), (context, request) -> {
-            //a body of unknown length can only end by closing, whatever the handler claims
-            Response response = new Response(new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8)));
+            //to HTTP/1.0 a body of unknown length can only end by closing, whatever the handler claims
+            Response response = new Response(new BufferedInputStream(new ByteArrayInputStream(longBody)));
             response.headers.add(Response.HEADER_CONNECTION, "keep-alive");
             return response;
         });
         try (TestServer server = new TestServer(router).start();
              RawHttpClient client = server.connect()) {
-            RawHttpClient.Response response = client.get("/stream-keep");
+            RawHttpClient.Response response = client.send("GET /stream-keep HTTP/1.0\r\n\r\n").readResponse();
             assertEquals(Collections.singletonList("close"), response.headers("Connection"));
             assertNull(response.header("Keep-Alive"));
-            assertEquals("abc", response.bodyText());
+            assertEquals(longBody.length, response.body.length);
+        }
+    }
+
+    /** A log that is written to between the moment its length is asked for and the moment it is sent. */
+    @Test
+    public void bodyLongerThanAnnouncedIsCutToItsLength() throws Exception {
+        for (int announced : new int[]{0, 5, 8192, 20_000}) {
+            byte[] body = new byte[announced + 10_000];
+            Arrays.fill(body, (byte) 'x');
+            Router router = router();
+            router.addRoute("/growing", Collections.singleton(Request.METHOD_GET), (context, request) ->
+                    new Response("application/octet-stream", announced, new ByteArrayInputStream(body)));
+            try (TestServer server = new TestServer(router).start();
+                 RawHttpClient client = server.connect()) {
+                RawHttpClient.Response response = client.get("/growing");
+                assertEquals(announced, response.body.length);
+                assertEquals("Keep-Alive", response.header("Connection"));
+                RawHttpClient.Response next = client.get("/stream");
+                assertTrue(next.statusLine.startsWith("HTTP/1.1 200"), announced + ": " + next.statusLine.length() + " bytes");
+                assertEquals("streamed body", next.bodyText(), "after " + announced);
+            }
+        }
+    }
+
+    @Test
+    public void bodyShorterThanAnnouncedEndsTheConnection() throws Exception {
+        Router router = router();
+        router.addRoute("/shrunk", Collections.singleton(Request.METHOD_GET), (context, request) ->
+                new Response("application/octet-stream", 30_000, new ByteArrayInputStream(new byte[20_000])));
+        try (TestServer server = new TestServer(router).start();
+             RawHttpClient client = server.connect()) {
+            //the client can tell, instead of waiting for the rest or taking the next response for it
+            IOException broken = assertThrows(IOException.class, () -> client.get("/shrunk"));
+            assertFalse(broken instanceof SocketTimeoutException, "the client was left waiting");
         }
     }
 

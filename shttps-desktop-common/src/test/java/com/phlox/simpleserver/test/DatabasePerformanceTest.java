@@ -32,7 +32,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class DatabasePerformanceTest {
     private static final int NUM_THREADS = 10;
-    private static final int OPERATIONS_PER_THREAD = 100;
+    /**
+     * What this checks is that nothing is lost when requests arrive in parallel, and the threads are
+     * what provokes that. Raise it to get throughput figures worth comparing.
+     */
+    private static final int OPERATIONS_PER_THREAD = 10;
     private static final String TEST_DATABASE = "test.db";
     private static final String TEST_TABLE = "perf_test_table";
     private static final String TEST_COLUMN = "test_column";
