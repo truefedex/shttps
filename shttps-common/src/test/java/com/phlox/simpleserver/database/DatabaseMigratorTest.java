@@ -23,8 +23,6 @@ public class DatabaseMigratorTest {
     @Test
     public void aFreshUsersDatabaseIsStampedCurrentAndNotAltered() throws Exception {
         RecordingOperations ops = new RecordingOperations();
-        ops.queryResult = FakeTableData.of(new String[]{"count"}, new Object[]{0});
-
         DatabaseMigrator.runMigrations(database(ops), true);
 
         assertTrue(ops.calls.stream().anyMatch(call -> call.contains("\"version\":6") || call.contains("\"version\": 6")),

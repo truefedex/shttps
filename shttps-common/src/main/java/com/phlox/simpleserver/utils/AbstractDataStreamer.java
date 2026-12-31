@@ -2,6 +2,7 @@ package com.phlox.simpleserver.utils;
 
 import com.phlox.server.utils.SHTTPSLoggerProxy;
 
+import java.io.FilterInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.IOException;
@@ -17,6 +18,8 @@ public abstract class AbstractDataStreamer {
     private Pipe.SourceChannel sourceChannel;
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final int bufferSize;
+    //set before the sink is closed, so whoever sees the end of the data knows whether it is all
+    private volatile boolean completed = false;
 
     private final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(getClass());
 
@@ -57,50 +60,86 @@ public abstract class AbstractDataStreamer {
         
         executeInBackground(() -> {
             try {
-                // Create a WritableByteChannel wrapper for the sink
-                WritableByteChannel outputChannel = new WritableByteChannel() {
-                    @Override
-                    public int write(ByteBuffer src) throws IOException {
-                        return sinkChannel.write(src);
-                    }
-
-                    @Override
-                    public boolean isOpen() {
-                        return sinkChannel.isOpen();
-                    }
-
-                    @Override
-                    public void close() throws IOException {
-                        sinkChannel.close();
-                    }
-                };
-                
-                // Create OutputStream adapter for the channel
-                OutputStream output = Channels.newOutputStream(outputChannel);
-                generateData(output);
-            } catch (Exception e) {
-                logger.e("Error generating data", e);
-            } finally {
+                generateAndCloseSink();
+            } catch (OutOfMemoryError e) {
+                //uncaught on this thread it would take the whole process down on Android
                 try {
-                    if (sinkChannel != null && sinkChannel.isOpen()) {
-                        sinkChannel.close();
-                    }
-                } catch (IOException e) {
-                    logger.e("Error closing sink channel", e);
+                    logger.e("Out of memory while generating data", e);
+                } catch (OutOfMemoryError ignored) {
+                    //logging allocates as well
                 }
             }
         });
     }
 
+    private void generateAndCloseSink() {
+        try {
+            // Create a WritableByteChannel wrapper for the sink
+            WritableByteChannel outputChannel = new WritableByteChannel() {
+                @Override
+                public int write(ByteBuffer src) throws IOException {
+                    return sinkChannel.write(src);
+                }
+
+                @Override
+                public boolean isOpen() {
+                    return sinkChannel.isOpen();
+                }
+
+                @Override
+                public void close() {
+                    //not the sink: a generator that closes its stream (a zip has to) is not done
+                    //until it returns, and the reader must not see the end before that is known
+                }
+            };
+            
+            // Create OutputStream adapter for the channel
+            OutputStream output = Channels.newOutputStream(outputChannel);
+            generateData(output);
+            completed = true;
+        } catch (Exception e) {
+            logger.e("Error generating data", e);
+        } finally {
+            try {
+                if (sinkChannel != null && sinkChannel.isOpen()) {
+                    sinkChannel.close();
+                }
+            } catch (IOException e) {
+                logger.e("Error closing sink channel", e);
+            }
+        }
+    }
+
+    /** Writes the data. Whoever reads it gets an error at the end of it if this one fails. */
     protected abstract void generateData(OutputStream output) throws Exception;
 
+    /**
+     * The generated data. Reading past what has been produced by a {@link #generateData} that
+     * failed throws instead of reporting the end: data that broke off must not pass for complete.
+     */
     public InputStream getInputStream() {
         if (!started.get()) {
             throw new IllegalStateException("Data generation thread has not been started");
         }
         
-        // Create a ReadableByteChannel wrapper for the source
-        return Channels.newInputStream(sourceChannel);
+        return new FilterInputStream(Channels.newInputStream(sourceChannel)) {
+            @Override
+            public int read() throws IOException {
+                return checkEnd(super.read());
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) throws IOException {
+                return checkEnd(super.read(buffer, offset, length));
+            }
+
+            private int checkEnd(int result) throws IOException {
+                if (result == -1 && !completed) {
+                    throw new IOException("The data broke off: its generation has failed");
+                }
+                return result;
+            }
+        };
     }
 }
 

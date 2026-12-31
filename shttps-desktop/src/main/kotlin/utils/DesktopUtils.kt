@@ -22,6 +22,19 @@ fun openUrlInBrowser(url: String) {
     }
 }
 
+/** Opens a new message to [address] in the user's mail client. */
+fun openMailTo(address: String) {
+    try {
+        if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MAIL)) {
+            Desktop.getDesktop().mail(URI("mailto", address, null))
+        } else {
+            openUrlInBrowser("mailto:$address")
+        }
+    } catch (e: Exception) {
+        println("Failed to open mail client for: $address")
+    }
+}
+
 /**
  * Opens a shell URI that is handled by the operating system rather than by a browser, such as
  * "ms-settings:startupapps".

@@ -110,7 +110,8 @@ public class WebDavPropFindHelper extends WebDavHelpersBase{
                 ISO_DATE.format(Instant.ofEpochMilli(r.created())));
         if (!isCollection) {
             if (want.wants("getcontentlength")) text(s, "getcontentlength", Long.toString(r.length()));
-            if (want.wants("getcontenttype"))   text(s, "getcontenttype", r.getType());
+            if (want.wants("getcontenttype"))   text(s, "getcontenttype",
+                    r.getType() != null ? r.getType() : "application/octet-stream");
             //if (want.wants("getetag"))          text(s, "getetag", etag(r));
         }
         s.endTag("DAV:", "prop");

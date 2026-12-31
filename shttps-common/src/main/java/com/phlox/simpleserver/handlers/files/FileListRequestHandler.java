@@ -6,7 +6,6 @@ import com.phlox.server.responses.Response;
 import com.phlox.server.responses.StandardResponses;
 import com.phlox.server.responses.TextResponse;
 import com.phlox.server.utils.docfile.DocumentFile;
-import com.phlox.simpleserver.SHTTPSApp;
 import com.phlox.simpleserver.SHTTPSConfig;
 import com.phlox.simpleserver.auth.AuthManager;
 import com.phlox.simpleserver.auth.User;
@@ -24,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -104,30 +104,20 @@ public class FileListRequestHandler extends BaseFileRequestHandler {
         Comparator<DocumentFile> comparator;
         switch (sort) {
             case "gallery":
+                //decided once per file: a comparator asks some twenty times per file in a folder of
+                //thousands. Keyed by identity, as DocumentFile has an equals() but no hashCode()
+                final Map<DocumentFile, Integer> ranks = new IdentityHashMap<>(files.length);
+                for (DocumentFile f : files) {
+                    ranks.put(f, galleryRank(f));
+                }
                 comparator = (f1, f2) -> {
                     int result = Boolean.compare(f2.isDirectory(), f1.isDirectory());
                     if (result != 0) {
                         return result;
                     }
-                    if (!f1.isDirectory()) {
-                        String type1 = SHTTPSApp.getInstance().platformUtils.getMimeType(f1.getUri());
-                        if (type1 == null) {
-                            type1 = "application/octet-stream";
-                        }
-                        String type2 = SHTTPSApp.getInstance().platformUtils.getMimeType(f2.getUri());
-                        if (type2 == null) {
-                            type2 = "application/octet-stream";
-                        }
-                        if (type1.startsWith("image/") && !type2.startsWith("image/")) {
-                            return -1 * sortMultiplier;
-                        } else if (type2.startsWith("image/") && !type1.startsWith("image/")) {
-                            return sortMultiplier;
-                        }
-                        if (type1.startsWith("video/") && !type2.startsWith("video/")) {
-                            return -1 * sortMultiplier;
-                        } else if (type2.startsWith("video/") && !type1.startsWith("video/")) {
-                            return sortMultiplier;
-                        }
+                    result = Integer.compare(ranks.get(f1), ranks.get(f2)) * sortMultiplier;
+                    if (result != 0) {
+                        return result;
                     }
                     return f1.getName().compareToIgnoreCase(f2.getName()) * sortMultiplier;
                 };
@@ -180,20 +170,32 @@ public class FileListRequestHandler extends BaseFileRequestHandler {
             jsonFile.put("length", Utils.formatFileSize(file.length()));
             jsonFile.put("modified", file.lastModified());
             if (searchPattern != null && !searchPattern.isEmpty()) {
-                String relativePath = destFile.getRelativePath(file);
-                //remove file or folder name from the end
-                if (relativePath.endsWith("/" + file.getName())) {
-                    relativePath = relativePath.substring(0, relativePath.length() - file.getName().length());
-                }
-                //remove leading slash
-                if (relativePath.startsWith("/")) {
-                    relativePath = relativePath.substring(1);
-                }
-                jsonFile.put("relativePath", relativePath);
+                jsonFile.put("relativePath", parentOf(destFile.getRelativePath(file)));
             }
             json.put(jsonFile);
         }
         return json;
+    }
+
+    /** The folder part with a slash at the end, or "" if there is none. A folder's path may end with a slash. */
+    private static String parentOf(String relativePath) {
+        if (relativePath == null) return "";
+        int start = relativePath.startsWith("/") ? 1 : 0;
+        int end = relativePath.length() - (relativePath.endsWith("/") ? 1 : 0);
+        return end <= start ? "" : relativePath.substring(start, relativePath.lastIndexOf('/', end - 1) + 1);
+    }
+
+    /**
+     * Images first, then videos, then everything else. Asks the file itself for its type rather
+     * than {@code SHTTPSPlatformUtils.getMimeType(uri)}: a listing of a SAF or MediaStore folder
+     * already carries the types, while resolving a content URI is an IPC call per file.
+     */
+    private static int galleryRank(DocumentFile file) {
+        if (file.isDirectory()) return 0;
+        String type = file.getType();
+        if (type != null && type.startsWith("image/")) return 0;
+        if (type != null && type.startsWith("video/")) return 1;
+        return 2;
     }
 
     private static boolean isInsideAny(List<String> dirs, String path) {

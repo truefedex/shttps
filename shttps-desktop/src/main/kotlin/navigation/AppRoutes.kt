@@ -34,6 +34,9 @@ data class CORSEditRoute(
 )
 
 @Serializable
+data object DomainNameRoute
+
+@Serializable
 data object ProfilesRoute
 
 @Serializable

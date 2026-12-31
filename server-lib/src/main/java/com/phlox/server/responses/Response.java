@@ -2,6 +2,7 @@ package com.phlox.server.responses;
 
 import com.phlox.server.SimpleHttpServer;
 import com.phlox.server.utils.MultiMap;
+import com.phlox.server.utils.Utils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,6 +17,8 @@ public class Response {
     public static final String HEADER_KEEP_ALIVE = "Keep-Alive";
     public static final String HEADER_CONTENT_TYPE = "Content-Type";
     public static final String HEADER_CONTENT_LENGTH = "Content-Length";
+    public static final String HEADER_TRANSFER_ENCODING = "Transfer-Encoding";
+    public static final String HEADER_CONTENT_ENCODING = "Content-Encoding";
     public static final String HEADER_ACCEPT_RANGES = "Accept-Ranges";
     public static final String HEADER_CONTENT_RANGE = "Content-Range";
     public static final String HEADER_LAST_MODIFIED = "Last-Modified";
@@ -41,6 +44,17 @@ public class Response {
     /** Header names are case-insensitive: "content-length" and "Content-Length" are one header. */
     public MultiMap<String, String> headers = MultiMap.caseInsensitive();
     public Object customData;
+    /**
+     * Lets the server gzip a body of known length while sending it, at the price of the length and
+     * of byte ranges. Whoever sets this has to answer range requests with care: bytes of the
+     * gzipped body and of the plain one must never be put together, see {@link GzipEncoding}.
+     */
+    public boolean gzipWhileSending = false;
+    /**
+     * How much of a body of known length is read and sent at a time. Set by the server from
+     * {@link SimpleHttpServer#transferBufferSize} just before the response is written.
+     */
+    public int transferBufferSize = Utils.DEFAULT_BUFFER_SIZE;
 
     public Response(InputStream stream) {
         this.stream = stream;
@@ -148,17 +162,56 @@ public class Response {
         return headersStr.append("\r\n").toString();
     }
 
+    /** Writes the status line and the headers alone, and lets go of the body. */
+    public void writeHead(OutputStream output) throws IOException {
+        try (InputStream ignored = getStream()) {
+            output.write(makeResponseHeader().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * Writes the response, with exactly as much of a body as its Content-Length says.
+     *
+     * @throws IOException also if the body turns out to be shorter than that; the connection has
+     * to be closed then, which is how the client finds out
+     */
     public void writeOut(OutputStream output) throws IOException {
         String header = makeResponseHeader();
         output.write(header.getBytes(StandardCharsets.UTF_8));
 
         try (InputStream responseStream = getStream()) {
             if (responseStream == null) return;
-            byte[] buffer = new byte[8192];
-            int readed;
-            while ((readed = responseStream.read(buffer)) > 0) {
-                output.write(buffer, 0, readed);
+            long length = announcedLength();
+            if (length >= 0) {
+                writeBody(responseStream, output, length);
+            } else {
+                Utils.copyStream(responseStream, output);
             }
+        }
+    }
+
+    /**
+     * Copies a body of known length. The source may have changed since it was asked for its length,
+     * a log being written to for one: what has been added must not be sent, as the client would take
+     * it for the beginning of the next response.
+     */
+    protected void writeBody(InputStream input, OutputStream output, long length) throws IOException {
+        long written = Utils.copyStream(input, output, length, transferBufferSize);
+        if (written < length) {
+            throw new IOException("The body ended after " + written + " of " + length + " bytes");
+        }
+    }
+
+    /** The length the client goes by, or -1 if it is told none it could use. */
+    private long announcedLength() {
+        String value = headers.get(HEADER_CONTENT_LENGTH);
+        if (value == null || headers.containsKey(HEADER_TRANSFER_ENCODING)) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return -1;//a script may write anything there
         }
     }
 }

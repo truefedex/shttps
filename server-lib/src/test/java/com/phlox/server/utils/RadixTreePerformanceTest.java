@@ -1,14 +1,20 @@
 package com.phlox.server.utils;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Prints how the tree compares with a linear scan over a map; nearly all of its time is that scan.
+ * It checks nothing - that the lookups are right is {@link RadixTreeTest}'s business - so it only
+ * runs with {@code -Pbenchmarks}.
+ */
+@Tag("benchmark")
 class RadixTreePerformanceTest {
     private static final int DATASET_SIZE = 100_000;
     private static final int SEARCH_ITERATIONS = 10_000;
@@ -108,14 +114,5 @@ class RadixTreePerformanceTest {
         System.out.println("\nRadixTree time: " + TimeUnit.NANOSECONDS.toMillis(radixTreeTime) + "ms");
         System.out.println("HashMap time: " + TimeUnit.NANOSECONDS.toMillis(hashMapTime) + "ms");
         System.out.println("RadixTree is " + String.format("%.2f", (double)hashMapTime / radixTreeTime) + "x faster");
-        
-        // Verify results match
-        for (String query : searchQueries) {
-            Integer radixResult = radixTree.findLongestPrefix(query);
-            Integer hashMapResult = findLongestPrefixWithHashMap(query);
-            assert Objects.equals(radixResult, hashMapResult) :
-                String.format("Results don't match for query '%s': RadixTree=%s, HashMap=%s", 
-                    query, radixResult, hashMapResult);
-        }
     }
-} 
+}

@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.util.Base64;
 
+import com.phlox.server.utils.SHTTPSLoggerProxy;
 import com.phlox.simpleserver.database.model.Column;
 import com.phlox.simpleserver.database.model.Table;
 import com.phlox.simpleserver.database.model.TableData;
@@ -29,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class DatabaseAndroid implements Database {
+    private static final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(DatabaseAndroid.class);
     private final String path;
     private final SQLiteDatabase database;
     private final ExecutorService writeExecutor;
@@ -53,7 +55,10 @@ public class DatabaseAndroid implements Database {
         this.database = SQLiteDatabase.openDatabase(path, null,
                 SQLiteDatabase.CREATE_IF_NECESSARY |
                         SQLiteDatabase.OPEN_READWRITE |
-                        SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING);
+                        SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING,
+                //the default one deletes the file, which may be any file the user has picked by mistake;
+                //without that, whoever has come across the damage gets an exception
+                damaged -> logger.e("Damaged or not a database: " + path));
         this.database.setForeignKeyConstraintsEnabled(true);
         this.writeExecutor = Executors.newSingleThreadExecutor();
         this.simpleDBOperations = new SimpleDatabaseOperations();

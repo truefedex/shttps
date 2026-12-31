@@ -36,6 +36,9 @@ public class DeleteFileRequestHandler extends BaseFileRequestHandler {
         if (!"application/json".equals(request.contentType)) return StandardResponses.BAD_REQUEST();
         context.requestBodyReader.readRequestBody(request);
 
+        if (request.body == null || request.body.size() == 0) {
+            return StandardResponses.BAD_REQUEST("The request body is empty");
+        }
         JSONObject json = new JSONObject(request.body.toString());
         String destPath = json.getString("path");
         DocumentFile root = config.getRootDir();

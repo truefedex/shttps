@@ -12,10 +12,12 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public abstract class ExternalProcessLauncher {
 
@@ -67,14 +69,43 @@ public abstract class ExternalProcessLauncher {
     abstract Response launch(Request request, String executeWith, File cgiScriptFile, User user,
                             @Nullable Integer executionTimeout) throws Exception;
 
+    /**
+     * Destroys the process if it is still running after {@code executionTimeout} milliseconds.
+     *
+     * @return set to true once that has happened; never set if there is no limit
+     */
+    protected static AtomicBoolean startTimeoutThread(Process process, @Nullable Integer executionTimeout,
+                                                      String threadName) {
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        if (executionTimeout == null || executionTimeout <= 0) {
+            return timedOut;
+        }
+        Thread timeoutThread = new Thread(() -> {
+            try {
+                Thread.sleep(executionTimeout);
+                if (process.isAlive()) {
+                    timedOut.set(true);
+                    destroyProcessForcibly(process);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, threadName);
+        timeoutThread.setDaemon(true);
+        timeoutThread.start();
+        return timedOut;
+    }
+
     protected static class ProcessDataStreamer extends AbstractDataStreamer {
         private final Process process;
         private final InputStream processInputStream;
+        private final AtomicBoolean timedOut;
 
-        public ProcessDataStreamer(Process process, InputStream processInputStream) {
+        public ProcessDataStreamer(Process process, InputStream processInputStream, AtomicBoolean timedOut) {
             super();
             this.process = process;
             this.processInputStream = processInputStream;
+            this.timedOut = timedOut;
         }
 
         @Override
@@ -82,7 +113,18 @@ public abstract class ExternalProcessLauncher {
             try {
                 // Copy remaining data from process input stream to output
                 Utils.copyStream(processInputStream, output);
+                //asked here and not after the wait below: a script that has closed its output is
+                //done with it, however long it goes on doing something else
+                if (timedOut.get()) {
+                    throw new IOException("The process was stopped by its execution time limit");
+                }
             } finally {
+                //if the client is gone nobody reads the output any more, and a process with more
+                //to say would block on it - and this thread on the process - forever
+                try {
+                    processInputStream.close();
+                } catch (IOException ignored) {
+                }
                 // Wait for process to complete and cleanup
                 try {
                     process.waitFor();

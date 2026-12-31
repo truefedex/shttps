@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.phlox.server.utils.docfile.DocumentFile;
+import com.phlox.server.utils.docfile.RawDocumentFile;
 import com.phlox.simpleserver.auth.User;
 import com.phlox.simpleserver.auth.UserRightsEvaluator;
 import com.phlox.simpleserver.auth.UserStore;
@@ -14,6 +15,7 @@ import com.phlox.simpleserver.utils.Holder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -102,8 +104,35 @@ public class StagedUploadTest {
         assertEquals(1, temp.toFile().list().length);
     }
 
+    @Test
+    public void aRenameThatThrowsLeavesThePreviousFile(@TempDir Path temp) throws Exception {
+        //as MediaStore does on Android 10 and with files of other applications
+        Files.writeString(temp.resolve("note.txt"), "old");
+        DocumentFile dir = new RawDocumentFile(null, temp.toFile()) {
+            @Override
+            public DocumentFile createFile(String mimeType, String displayName) {
+                super.createFile(mimeType, displayName);
+                return new RawDocumentFile(this, temp.resolve(displayName).toFile()) {
+                    @Override
+                    public boolean renameTo(String name) {
+                        throw new IllegalArgumentException("Movement not allowed");
+                    }
+                };
+            }
+        };
+
+        StagedUpload upload = open(dir, "note.txt", new StorageQuota(null, store(null)), 3);
+        try (OutputStream out = upload.stream()) {
+            out.write("new".getBytes());
+        }
+        assertThrows(IOException.class, upload::commit);
+
+        assertEquals("old", Files.readString(temp.resolve("note.txt")));
+        assertEquals(1, temp.toFile().list().length);
+    }
+
     private static StagedUpload open(DocumentFile dir, String name, StorageQuota quota, long expected) throws Exception {
-        return StagedUpload.open(dir, "text/plain", name, dir.findFile(name), quota, expected,
+        return StagedUpload.open(dir, "text/plain", name, dir.findFile(name), quota, expected, 8192,
                 message -> new IllegalStateException(message),
                 DocumentFile::openOutputStream);
     }

@@ -97,11 +97,12 @@ public class DefaultRequestHeadersParser implements RequestHeadersParser {
     private static void parseRequestLine(Request request, String line) throws BadRequestException {
         String[] parts = line.split(" ", -1);
         if (parts.length != 3 || !isToken(parts[0]) || parts[1].isEmpty() ||
-                !(parts[2].equals("HTTP/1.1") || parts[2].equals("HTTP/1.0"))) {
+                !(parts[2].equals(Request.PROTOCOL_HTTP_1_1) || parts[2].equals(Request.PROTOCOL_HTTP_1_0))) {
             throw new BadRequestException("Malformed request line");
         }
         request.method = parts[0].toUpperCase();
         request.rawPathAndQuery = parts[1];
+        request.protocol = parts[2];
         //do not use java.net.URI here: it is a strict RFC 3986 parser, while
         //real-world clients send unencoded '{', '[', '"' etc. in the query
         int q = request.rawPathAndQuery.indexOf('?');

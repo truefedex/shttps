@@ -26,7 +26,8 @@ import java.util.zip.ZipOutputStream;
  * <p>The produced archive layout:
  * <pre>
  * config.json        // serialized {@link SHTTPSConfig#serializeAll()}
- * tls_cert.bin       // raw TLS keystore bytes (PKCS12/BKS) - present iff TLS is enabled and a cert is set
+ * tls_cert.bin       // raw TLS keystore bytes (PKCS12/BKS) - present iff TLS is enabled and the user
+ *                    // has installed a cert; the generated one is in config.json
  * database.db        // SQLite database file - present iff database is enabled and the file exists
  * root/...           // (optional) full contents of the configured server root directory
  * cgi/...            // contents of the CGI root folder - only when it is not located inside root/
@@ -92,7 +93,7 @@ public class DataExporter {
             if (certBytes != null && certBytes.length > 0) {
                 writeBytesEntry(zip, FILE_TLS_CERT, certBytes);
             } else {
-                logger.w("TLS is enabled but no certificate bytes were available - skipping cert export");
+                logger.i("No installed TLS certificate to export");
             }
         }
 

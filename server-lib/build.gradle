@@ -20,7 +20,14 @@ dependencies {
 }
 
 test {
-    useJUnitPlatform()
+    //benchmarks print figures rather than check anything and take most of a minute each, so they
+    //run only when asked for: -Pbenchmarks
+    def runBenchmarks = project.hasProperty('benchmarks')
+    useJUnitPlatform {
+        if (!runBenchmarks) excludeTags 'benchmark'
+    }
+    //a measurement is asked for to be taken again, not to be reported as up to date
+    if (runBenchmarks) outputs.upToDateWhen { false }
 }
 
 //coverage report: ./gradlew :server-lib:jacocoTestReport -> build/reports/jacoco/test/html/index.html

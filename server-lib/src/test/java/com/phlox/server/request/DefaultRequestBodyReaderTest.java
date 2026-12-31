@@ -126,6 +126,35 @@ public class DefaultRequestBodyReaderTest {
         assertEquals('N', request.input.read());
     }
 
+    @Test
+    public void parsesChunkedMultipartWithTheBoundaryAcrossChunks() throws Exception {
+        String body = "--B\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n" +
+                "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n-\r\n" +
+                "--B--\r\n";
+        for (int chunk = 1; chunk < body.length(); chunk++) {
+            StringBuilder wire = new StringBuilder();
+            for (int i = 0; i < body.length(); i += chunk) {
+                String piece = body.substring(i, Math.min(body.length(), i + chunk));
+                wire.append(Integer.toHexString(piece.length())).append("\r\n").append(piece).append("\r\n");
+            }
+            wire.append("0\r\n\r\nNEXT");
+            Request request = new Request();
+            request.method = Request.METHOD_POST;
+            request.input = new ScannerInputStream(new ByteArrayInputStream(wire.toString().getBytes(StandardCharsets.UTF_8)));
+            request.contentLength = -1;
+            request.bodyStream = new ChunkedBodyStream(request.input);
+            request.contentType = Request.CONTENT_TYPE_MULTIPART_FORM;
+            request.boundary = "B";
+
+            new DefaultRequestBodyReader().readRequestBody(request);
+
+            assertEquals("", part(request, "empty").getDataAsString());
+            assertEquals("one\r\n-", part(request, "a").getDataAsString());
+            assertTrue(request.bodyStream.drainRemaining(100));
+            assertEquals('N', request.input.read());
+        }
+    }
+
     private static FormDataPart part(Request request, String name) {
         for (FormDataPart part : request.multipartData) {
             if (name.equals(part.name)) return part;

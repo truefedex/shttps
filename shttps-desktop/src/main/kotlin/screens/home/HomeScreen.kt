@@ -26,9 +26,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.Button
+import androidx.compose.material.ButtonDefaults.textButtonColors
 import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Checkbox
 import androidx.compose.material.CheckboxDefaults
@@ -88,11 +90,22 @@ import androidx.navigation.NavHostController
 import com.phlox.server.utils.docfile.RawDocumentFile
 import com.phlox.simpleserver.SHTTPSConfig
 import com.phlox.simpleserver.components.ExpandableSection
+import com.phlox.simpleserver.ddns.DdnsError
+import com.phlox.simpleserver.ddns.DdnsStatus
+import com.phlox.simpleserver.ddns.ExternalHost
+import com.phlox.simpleserver.ddns.HostVerification
+import com.phlox.simpleserver.mdns.LanName
 import com.phlox.simpleserver.dialogs.DialogButton
 import com.phlox.simpleserver.dialogs.MessageDialog
 import com.phlox.simpleserver.dialogs.UpdateAvailableDialog
+import com.phlox.simpleserver.ext.DesktopExtensions
+import com.phlox.simpleserver.dialogs.ActivatePlusDialog
+import com.phlox.simpleserver.dialogs.MessageDialogData
+import com.phlox.simpleserver.licensing.ScreenShareLockedNotice
 import com.phlox.simpleserver.screens.home.dialogs.ClientWhiteListDialog
 import com.phlox.simpleserver.screens.home.dialogs.ExportChoiceDialog
+import com.phlox.simpleserver.screens.home.dialogs.CertificateImportDialog
+import com.phlox.simpleserver.screens.home.dialogs.GenerateCertificateDialog
 import com.phlox.simpleserver.screens.home.dialogs.HostnameDialog
 import com.phlox.simpleserver.screens.home.dialogs.ImportConfirmDialog
 import com.phlox.simpleserver.screens.home.dialogs.InitDatabaseDialog
@@ -103,6 +116,8 @@ import com.phlox.simpleserver.screens.home.dialogs.PasswordDialog
 import com.phlox.simpleserver.screens.home.dialogs.PortEditDialog
 import com.phlox.simpleserver.screens.home.dialogs.RateLimitDialog
 import com.phlox.simpleserver.screens.home.dialogs.CharsetDialog
+import com.phlox.simpleserver.screens.home.dialogs.FileCachingDialog
+import com.phlox.simpleserver.screens.home.dialogs.ServerLimitsDialog
 import com.phlox.simpleserver.screens.home.dialogs.ShutdownByInactivityDialog
 import com.phlox.simpleserver.screens.home.dialogs.TransactionLimitsDialog
 import com.phlox.simpleserver.screens.home.dialogs.UserCredentialsDialog
@@ -135,7 +150,9 @@ private const val SECTION_HANDLERS = "handlers"
 private const val SECTION_CHANNELS = "channels"
 private const val SECTION_SCREEN = "screen"
 private const val SECTION_SECURITY = "security"
-private const val SECTION_MISC = "misc"
+private const val SECTION_HTTP = "http"
+//was the "Misc" section; the tag stays, or its stored collapsed state would be lost
+private const val SECTION_APPLICATION = "misc"
 
 private enum class ReachabilityState {
     ALL_INTERFACES,
@@ -177,6 +194,57 @@ private fun resolveReachability(allowedInterfaces: Array<Int>?, shownInterface: 
     }
 }
 
+/** @param url null while there is nothing to copy or to open */
+@Composable
+private fun UrlRow(text: String, url: String?, onCopy: (String) -> Unit, onShowQr: (String) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, modifier = Modifier.weight(1f, fill = false))
+        listOf(
+            Icons.Default.CopyAll to onCopy,
+            Icons.Default.QrCode to onShowQr,
+            Icons.Default.OpenInBrowser to { it: String -> openUrlInBrowser(it) }
+        ).forEach { (icon, action) ->
+            IconButton(onClick = { url?.let(action) }, enabled = url != null) {
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colors.onPrimary)
+            }
+        }
+    }
+}
+
+/** The only trace of access from the internet for those who do not use it. */
+@Composable
+private fun DomainNameRow(host: String, ddnsStatus: DdnsStatus?, onClick: () -> Unit) {
+    val error = ddnsStatus?.error
+    //waiting for Wi-Fi is what the user asked for, not a failure
+    val failed = host.isNotEmpty() && error != null && error != DdnsError.WAITING_FOR_WIFI
+    Row(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(stringResource(Res.string.domain_name_label))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = when {
+                host.isEmpty() -> stringResource(Res.string.domain_name_none)
+                failed -> stringResource(Res.string.domain_name_update_failed, host)
+                else -> host
+            },
+            color = if (failed) MaterialTheme.colors.error else MaterialTheme.colors.onSurface,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        IconButton(onClick = onClick) {
+            Icon(Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colors.onPrimary)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterialApi::class)
 @Composable
 fun HomeScreen(
@@ -190,6 +258,7 @@ fun HomeScreen(
     onNavigateToAuthDetails: () -> Unit,
     onNavigateToCgiList: () -> Unit,
     onNavigateToChannelsList: () -> Unit,
+    onNavigateToDomainName: () -> Unit,
     //null when the app was started with an explicit config path: there is nothing to switch
     //between then, so the menu entry is left out entirely
     onNavigateToProfiles: (() -> Unit)?,
@@ -201,7 +270,18 @@ fun HomeScreen(
 ) {
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsState()
+    val ddnsStatus by viewModel.ddnsStatus.collectAsState()
+    val serverCertificate by viewModel.certificate.collectAsState()
+    val acmeStatus by viewModel.acmeStatus.collectAsState()
+    val certificateImportStep by viewModel.certificateImportStep.collectAsState()
+    val acmeSettings by viewModel.acmeSettings.collectAsState()
+    val portMappingStatus by viewModel.portMappingStatus.collectAsState()
+    //not part of the state: the name is edited on a screen of its own, and coming back reads it anew
+    val externalUrl = ExternalHost.getUrl(viewModel.config, portMappingStatus)
+    val lanNameStatus by viewModel.lanNameStatus.collectAsState()
+    val lanUrl = LanName.getUrl(viewModel.config)
     val scrollState = rememberScrollState()
+    var showActivatePlusDialog by remember { mutableStateOf(false) }
     val backStackEntry = remember { navController.currentBackStackEntry!! }
     val savedStateHandle = backStackEntry.savedStateHandle
     val redirectsWasEdited by savedStateHandle.getStateFlow("redirectsWasEdited", initialValue = false)
@@ -244,11 +324,14 @@ fun HomeScreen(
 
     var showHostnameDialog by remember { mutableStateOf(false) }
     var showCharsetDialog by remember { mutableStateOf(false) }
+    var showFileCachingDialog by remember { mutableStateOf(false) }
+    var showServerLimitsDialog by remember { mutableStateOf(false) }
 
     var tmpTlsKeyPath: PlatformFile? by remember { mutableStateOf (null) }
     var showKeystorePasswordDialog by remember { mutableStateOf(false) }
     var tmpKeystorePassword: String? by remember { mutableStateOf (null) }
     var showKeyPasswordDialog by remember { mutableStateOf(false) }
+    var showGenerateCertificateDialog by remember { mutableStateOf(false) }
 
     var showExportChoiceDialog by remember { mutableStateOf(false) }
     var showImportConfirmDialog by remember { mutableStateOf(false) }
@@ -257,6 +340,7 @@ fun HomeScreen(
     val exportInProgressMsg = stringResource(Res.string.export_in_progress)
     val exportDoneMsg = stringResource(Res.string.export_done)
     val exportFailedFmt = stringResource(Res.string.export_failed)
+    val certificateSavedMsg = stringResource(Res.string.certificate_saved)
     val importInProgressMsg = stringResource(Res.string.import_in_progress)
     val importDoneMsg = stringResource(Res.string.import_done)
     val importFailedFmt = stringResource(Res.string.import_failed)
@@ -297,6 +381,22 @@ fun HomeScreen(
         }
     }
 
+    /** @param continued for the file that is still missing, a key or a certificate */
+    fun chooseCertificateFile(continued: Boolean) {
+        scope.launch {
+            val file = FileKit.openFilePicker(
+                type = FileKitType.File(
+                    extensions = arrayOf("pem", "crt", "cer", "der", "key", "p8", "p7b", "p7c", "p12", "pfx", "jks")
+                ),
+                dialogSettings = FileKitDialogSettings(title = selectTlsCertTitle)
+            ) ?: return@launch
+            if (!viewModel.addCertificateFile(File(file.absolutePath()), continued)) {
+                tmpTlsKeyPath = file
+                showKeystorePasswordDialog = true
+            }
+        }
+    }
+
     fun runExport(includeRoot: Boolean) {
         scope.launch {
             val saved = FileKit.openFileSaver(
@@ -311,6 +411,22 @@ fun HomeScreen(
                 // and show the result message.
                 showSnackbar(
                     if (error == null) exportDoneMsg else exportFailedFmt.format(error)
+                )
+            }
+        }
+    }
+
+    fun runCertificateSaving() {
+        scope.launch {
+            val saved = FileKit.openFileSaver(
+                suggestedName = "shttps-certificate",
+                defaultExtension = "crt",
+                allowedExtensions = setOf("crt"),
+            ) ?: return@launch
+            viewModel.saveCertificate(File(saved.absolutePath())) { error ->
+                showSnackbar(
+                    if (error == null) certificateSavedMsg else exportFailedFmt.format(error),
+                    SnackbarDuration.Long
                 )
             }
         }
@@ -624,56 +740,39 @@ fun HomeScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(stringResource(Res.string.url_label, uiState.url?.toString() ?: stringResource(Res.string.not_available)))
-                        IconButton(
-                            onClick = {
-                                if (uiState.url != null) {
-                                    copyToClipboard(uiState.url.toString())
-                                    showSnackbar(urlCopiedMsg)
-                                }
-                            },
-                            enabled = uiState.url != null
-                        ) {
-                            Icon(
-                                Icons.Default.CopyAll,
-                                contentDescription = null,
-                                tint = MaterialTheme.colors.onPrimary
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                if (uiState.url != null) {
-                                    onNavigateToQr(uiState.url.toString())
-                                }
-                            },
-                            enabled = uiState.url != null
-                        ) {
-                            Icon(
-                                Icons.Default.QrCode,
-                                contentDescription = null,
-                                tint = MaterialTheme.colors.onPrimary
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                if (uiState.url != null) {
-                                    openUrlInBrowser(uiState.url.toString())
-                                }
-                            },
-                            enabled = uiState.url != null
-                        ) {
-                            Icon(
-                                Icons.Default.OpenInBrowser,
-                                contentDescription = null,
-                                tint = MaterialTheme.colors.onPrimary
-                            )
-                        }
+                    val onCopyUrl: (String) -> Unit = {
+                        copyToClipboard(it)
+                        showSnackbar(urlCopiedMsg)
+                    }
+                    UrlRow(
+                        text = stringResource(Res.string.url_label,
+                            uiState.url?.toString() ?: stringResource(Res.string.not_available)),
+                        url = uiState.url?.toString(),
+                        onCopy = onCopyUrl,
+                        onShowQr = onNavigateToQr
+                    )
+                    if (lanUrl != null && lanNameStatus?.isProblem == true) {
+                        Text(
+                            stringResource(Res.string.lan_name_label) + " " +
+                                    stringResource(Res.string.lan_name_unavailable, viewModel.config.lanName),
+                            color = MaterialTheme.colors.error,
+                            modifier = Modifier.clickable(onClick = onNavigateToDomainName).padding(vertical = 4.dp)
+                        )
+                    } else if (lanUrl != null) {
+                        UrlRow(
+                            text = stringResource(Res.string.lan_name_label) + " " + lanUrl,
+                            url = lanUrl,
+                            onCopy = onCopyUrl,
+                            onShowQr = onNavigateToQr
+                        )
+                    }
+                    if (externalUrl != null) {
+                        UrlRow(
+                            text = stringResource(Res.string.external_url_label) + " " + externalUrl,
+                            url = externalUrl,
+                            onCopy = onCopyUrl,
+                            onShowQr = onNavigateToQr
+                        )
                     }
 
                     Row(
@@ -730,6 +829,13 @@ fun HomeScreen(
                                 }
                         )
                     }
+
+                    DomainNameRow(
+                        host = viewModel.config.externalHost,
+                        ddnsStatus = ddnsStatus,
+                        onClick = onNavigateToDomainName
+                    )
+                    acmeStatus?.takeIf { it.urgent }?.let { UrgentCertificateProblem(it) }
 
                     Row {
                         Button(
@@ -912,44 +1018,11 @@ fun HomeScreen(
                     expanded = SECTION_SCREEN !in uiState.collapsedSections,
                     onExpandedChange = { viewModel.setSectionExpanded(SECTION_SCREEN, it) }
                 ) {
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = uiState.isScreenShareEnabled,
-                            onCheckedChange = { isChecked ->
-                                viewModel.updateScreenShareEnabled(isChecked)
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        val screenTitle = stringResource(Res.string.remote_screen)
-                        val screenInfo = stringResource(Res.string.enable_screen_share_info)
-                        Text(
-                            text = stringResource(Res.string.enable_screen_share),
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = {
-                            viewModel.showMessageDialog(screenTitle, screenInfo)
-                        }) {
-                            Icon(
-                                Icons.Default.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colors.onPrimary
-                            )
-                        }
-                    }
-
-                    // Letting someone drive the machine is a bigger step than letting them watch
-                    // it, and it is meaningless without the picture - so it appears only once
-                    // sharing is on, rather than sitting there greyed out. Switching sharing back
-                    // off clears the flag too, so this never comes back already ticked.
-                    AnimatedVisibility(
-                        visible = uiState.remoteControlSupported && uiState.isScreenShareEnabled
-                    ) {
+                    // A build of a paid edition that has not been activated offers activation
+                    // here instead - the section is the feature's advert, see EditionLicense
+                    if (uiState.editionLocked) {
+                        ScreenShareLockedNotice(onActivate = { showActivatePlusDialog = true })
+                    } else {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -957,21 +1030,20 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
-                                checked = uiState.isRemoteControlEnabled,
+                                checked = uiState.isScreenShareEnabled,
                                 onCheckedChange = { isChecked ->
-                                    viewModel.updateRemoteControlEnabled(isChecked)
+                                    viewModel.updateScreenShareEnabled(isChecked)
                                 }
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            val controlTitle = stringResource(Res.string.enable_remote_control)
-                            val controlInfo =
-                                stringResource(Res.string.enable_remote_control_info)
+                            val screenTitle = stringResource(Res.string.remote_screen)
+                            val screenInfo = stringResource(Res.string.enable_screen_share_info)
                             Text(
-                                text = stringResource(Res.string.enable_remote_control),
+                                text = stringResource(Res.string.enable_screen_share),
                                 modifier = Modifier.weight(1f)
                             )
                             IconButton(onClick = {
-                                viewModel.showMessageDialog(controlTitle, controlInfo)
+                                viewModel.showMessageDialog(screenTitle, screenInfo)
                             }) {
                                 Icon(
                                     Icons.Default.Info,
@@ -980,38 +1052,77 @@ fun HomeScreen(
                                 )
                             }
                         }
-                    }
 
-                    // Who gets to see the screen is decided here, one viewer at a time - on by
-                    // default, so it only needs to be visible once there is a screen to see.
-                    AnimatedVisibility(visible = uiState.isScreenShareEnabled) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        // Letting someone drive the machine is a bigger step than letting them watch
+                        // it, and it is meaningless without the picture - so it appears only once
+                        // sharing is on, rather than sitting there greyed out. Switching sharing back
+                        // off clears the flag too, so this never comes back already ticked.
+                        AnimatedVisibility(
+                            visible = uiState.remoteControlSupported && uiState.isScreenShareEnabled
                         ) {
-                            Checkbox(
-                                checked = uiState.isScreenShareConfirmationEnabled,
-                                onCheckedChange = { isChecked ->
-                                    viewModel.updateScreenShareConfirmationEnabled(isChecked)
-                                }
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val confirmTitle = stringResource(Res.string.confirm_screen_access)
-                            val confirmInfo = stringResource(Res.string.confirm_screen_access_info)
-                            Text(
-                                text = confirmTitle,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(onClick = {
-                                viewModel.showMessageDialog(confirmTitle, confirmInfo)
-                            }) {
-                                Icon(
-                                    Icons.Default.Info,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colors.onPrimary
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = uiState.isRemoteControlEnabled,
+                                    onCheckedChange = { isChecked ->
+                                        viewModel.updateRemoteControlEnabled(isChecked)
+                                    }
                                 )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                val controlTitle = stringResource(Res.string.enable_remote_control)
+                                val controlInfo =
+                                    stringResource(Res.string.enable_remote_control_info)
+                                Text(
+                                    text = stringResource(Res.string.enable_remote_control),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = {
+                                    viewModel.showMessageDialog(controlTitle, controlInfo)
+                                }) {
+                                    Icon(
+                                        Icons.Default.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colors.onPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        // Who gets to see the screen is decided here, one viewer at a time - on by
+                        // default, so it only needs to be visible once there is a screen to see.
+                        AnimatedVisibility(visible = uiState.isScreenShareEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = uiState.isScreenShareConfirmationEnabled,
+                                    onCheckedChange = { isChecked ->
+                                        viewModel.updateScreenShareConfirmationEnabled(isChecked)
+                                    }
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                val confirmTitle = stringResource(Res.string.confirm_screen_access)
+                                val confirmInfo = stringResource(Res.string.confirm_screen_access_info)
+                                Text(
+                                    text = confirmTitle,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = {
+                                    viewModel.showMessageDialog(confirmTitle, confirmInfo)
+                                }) {
+                                    Icon(
+                                        Icons.Default.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colors.onPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -1376,58 +1487,20 @@ fun HomeScreen(
                     AnimatedVisibility(
                         visible = uiState.useTlsEncryption
                     ) {
-                        Column {
-                            Button(
-                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                onClick = {
-                                    scope.launch {
-                                        val file = FileKit.openFilePicker(
-                                            type = FileKitType.File(
-                                                extensions = arrayOf("p12", "pfx")
-                                            ),
-                                            dialogSettings = FileKitDialogSettings(title = selectTlsCertTitle)
-                                        )
-                                         if (file != null) {
-                                             tmpTlsKeyPath = file
-                                             showKeystorePasswordDialog = true
-                                         }
-                                    }
-                                }) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f).padding(vertical = 8.dp)
-                                    ) {
-                                        Text(
-                                            text = stringResource(Res.string.tls_certificate_file),
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = uiState.tlsCertPath ?: stringResource(Res.string.not_available),
-                                            fontWeight = FontWeight.Light
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Icon(
-                                        Icons.Default.FolderOpen,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colors.onPrimary,
-                                        modifier = Modifier.width(32.dp).height(32.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = if (uiState.tlsCertPath != null)
-                                    stringResource(Res.string.certificate_installed) else
-                                        stringResource(Res.string.not_installed_cert_hint),
-                                fontSize = 12.sp,
-                                color = if (uiState.tlsCertPath != null)
-                                    Color.Green else
-                                    MaterialTheme.colors.onSurface.copy(alpha = 0.7f)
-                            )
-                        }
+                        CertificateSection(
+                            uiState = uiState,
+                            certificate = serverCertificate,
+                            acmeStatus = acmeStatus,
+                            acmeSettings = acmeSettings,
+                            config = viewModel.config,
+                            onChooseFile = { chooseCertificateFile(false) },
+                            onUseSelfSigned = { viewModel.useOwnCertificate(acme = false) },
+                            onUseLetsEncrypt = { viewModel.useOwnCertificate(acme = true) },
+                            onRequestCertificate = { viewModel.requestAcmeCertificate(it) },
+                            onOpenDomainName = onNavigateToDomainName,
+                            onSave = { runCertificateSaving() },
+                            onGenerateNew = { showGenerateCertificateDialog = true }
+                        )
                     }
 
                     Row(
@@ -1442,7 +1515,7 @@ fun HomeScreen(
                                 if (isChecked) {
                                     showHostnameDialog = true
                                 } else {
-                                    viewModel.updateVerifyHost(false)
+                                    viewModel.updateHostVerification(false, viewModel.config.host)
                                 }
                             }
                         )
@@ -1473,11 +1546,158 @@ fun HomeScreen(
                     }
                 }
 
-                // Misc Section
+                // HTTP Section
                 ExpandableSection(
-                    title = stringResource(Res.string.misc),
-                    expanded = SECTION_MISC !in uiState.collapsedSections,
-                    onExpandedChange = { viewModel.setSectionExpanded(SECTION_MISC, it) }
+                    title = stringResource(Res.string.http),
+                    expanded = SECTION_HTTP !in uiState.collapsedSections,
+                    onExpandedChange = { viewModel.setSectionExpanded(SECTION_HTTP, it) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = viewModel.hasHeadersOverridesDefined(),
+                            onCheckedChange = { isChecked ->
+                                navController.navigate(HeadersOverridesListRoute)
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(Res.string.customize_headers),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = (uiState.defaultTextCharset ?: "").isNotEmpty(),
+                            onCheckedChange = { isChecked ->
+                                showCharsetDialog = true
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(Res.string.custom_charset),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = uiState.compressionEnabled,
+                            onCheckedChange = { viewModel.updateCompressionEnabled(it) }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(Res.string.compress_responses),
+                            modifier = Modifier.weight(1f)
+                        )
+                        val compressionTitle = stringResource(Res.string.compress_responses)
+                        val compressionInfo = stringResource(Res.string.compress_responses_info)
+                        IconButton(onClick = {
+                            viewModel.showMessageDialog(compressionTitle, compressionInfo)
+                        }) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colors.onPrimary
+                            )
+                        }
+                    }
+
+                    val cacheControl = SHTTPSConfig.cacheControlFor(
+                        uiState.fileCacheMaxAgeSeconds, uiState.fileCachePrivate)
+                    val fileCachingText = stringResource(Res.string.file_caching)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = cacheControl != null,
+                            onCheckedChange = { showFileCachingDialog = true }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (cacheControl != null) "$fileCachingText ($cacheControl)" else fileCachingText,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = uiState.redirectsDefined,
+                            onCheckedChange = { isChecked ->
+                                onNavigateToRedirectionsListScreen.invoke()
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(Res.string.redirections),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = uiState.corsRulesDefined,
+                            onCheckedChange = { isChecked ->
+                                onNavigateToCORSRulesListScreen.invoke()
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(Res.string.cors),
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = {
+                            openUrlInBrowser("https://en.wikipedia.org/wiki/Cross-origin_resource_sharing")
+                        }) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colors.onPrimary
+                            )
+                        }
+                    }
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp),
+                        onClick = { showServerLimitsDialog = true }
+                    ) {
+                        Text(stringResource(Res.string.server_limits))
+                    }
+                }
+
+                // Application Section
+                ExpandableSection(
+                    title = stringResource(Res.string.application),
+                    expanded = SECTION_APPLICATION !in uiState.collapsedSections,
+                    onExpandedChange = { viewModel.setSectionExpanded(SECTION_APPLICATION, it) }
                 ) {
 
                     if (uiState.autostartManagedBySystem) {
@@ -1561,91 +1781,6 @@ fun HomeScreen(
                             text = shutdownByInactivityCheckboxText,
                             modifier = Modifier.weight(1f)
                         )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = viewModel.hasHeadersOverridesDefined(),
-                            onCheckedChange = { isChecked ->
-                                navController.navigate(HeadersOverridesListRoute)
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(Res.string.customize_headers),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = (uiState.defaultTextCharset ?: "").isNotEmpty(),
-                            onCheckedChange = { isChecked ->
-                                showCharsetDialog = true
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(Res.string.custom_charset),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = uiState.redirectsDefined,
-                            onCheckedChange = { isChecked ->
-                                onNavigateToRedirectionsListScreen.invoke()
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(Res.string.redirections),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = uiState.corsRulesDefined,
-                            onCheckedChange = { isChecked ->
-                                onNavigateToCORSRulesListScreen.invoke()
-                            }
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(Res.string.cors),
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = {
-                            openUrlInBrowser("https://en.wikipedia.org/wiki/Cross-origin_resource_sharing")
-                        }) {
-                            Icon(
-                                Icons.Default.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colors.onPrimary
-                            )
-                        }
                     }
                 }
             }
@@ -1800,17 +1935,50 @@ fun HomeScreen(
                 )
             }
 
+            if (showFileCachingDialog) {
+                FileCachingDialog(
+                    currentMaxAgeSeconds = uiState.fileCacheMaxAgeSeconds,
+                    currentOnlyInBrowser = uiState.fileCachePrivate,
+                    onConfirm = { maxAgeSeconds, onlyInBrowser ->
+                        showFileCachingDialog = false
+                        viewModel.updateFileCaching(maxAgeSeconds, onlyInBrowser)
+                    },
+                    onDismiss = { showFileCachingDialog = false }
+                )
+            }
+
+            if (showServerLimitsDialog) {
+                ServerLimitsDialog(
+                    current = uiState.serverLimits,
+                    currentAtomicUploads = uiState.atomicUploads,
+                    onConfirm = { limits, atomicUploads ->
+                        showServerLimitsDialog = false
+                        viewModel.updateServerLimits(limits, atomicUploads)
+                    },
+                    onDismiss = { showServerLimitsDialog = false }
+                )
+            }
+
             if (showHostnameDialog) {
                 HostnameDialog(
-                    currentHostname = uiState.hostname,
-                    onConfirm = { hostname ->
+                    names = viewModel.config.host ?: "",
+                    ownNames = HostVerification.getOwnNames(viewModel.config),
+                    onConfirm = { names ->
                         showHostnameDialog = false
-                        viewModel.updateHostname(hostname)
-                        viewModel.updateVerifyHost(hostname != null)
+                        viewModel.updateHostVerification(true, names)
                     },
                     onDismiss = {
                         showHostnameDialog = false
                     }
+                )
+            }
+
+            certificateImportStep?.let { step ->
+                CertificateImportDialog(
+                    step = step,
+                    onChooseFile = { chooseCertificateFile(true) },
+                    onPassword = { viewModel.finishCertificateImport(it) },
+                    onDismiss = { viewModel.cancelCertificateImport() }
                 )
             }
 
@@ -1840,6 +2008,18 @@ fun HomeScreen(
                     },
                     onDismiss = {
                         showKeyPasswordDialog = false
+                    }
+                )
+            }
+
+            if (showGenerateCertificateDialog) {
+                GenerateCertificateDialog(
+                    onConfirm = {
+                        showGenerateCertificateDialog = false
+                        viewModel.generateNewCertificate()
+                    },
+                    onDismiss = {
+                        showGenerateCertificateDialog = false
                     }
                 )
             }
@@ -1917,12 +2097,30 @@ fun HomeScreen(
             //hoisted above the NavHost, so the prompt appears the first time the user opens the
             //window (NewClientPrompts solves the same problem the other way, with a window of its
             //own, which an update notice does not warrant).
+            if (showActivatePlusDialog) {
+                ActivatePlusDialog(onDismiss = { showActivatePlusDialog = false })
+            }
+
+            //gated on the window for the same reason as the update prompt below: the license is
+            //checked at startup, possibly while the app sits hidden in the tray
+            if (uiState.licenseRevoked && windowVisible.value) {
+                MessageDialog(
+                    MessageDialogData(
+                        title = stringResource(Res.string.license_check_failed),
+                        message = stringResource(Res.string.license_revoked_message),
+                        onDismiss = { viewModel.dismissLicenseRevoked() }
+                    )
+                )
+            }
+
             val update = uiState.availableUpdate
             if (update != null && windowVisible.value) {
                 UpdateAvailableDialog(
                     release = update,
                     onDownload = {
-                        openUrlInBrowser(update.releaseUrl)
+                        //a build published elsewhere replaces the destination, not the
+                        //announcement - see DesktopExtension.updateDownloadPageUrl
+                        openUrlInBrowser(DesktopExtensions.updateDownloadPageUrl ?: update.releaseUrl)
                         viewModel.dismissUpdate()
                     },
                     onSkipVersion = { viewModel.skipUpdateVersion(update.versionName) },

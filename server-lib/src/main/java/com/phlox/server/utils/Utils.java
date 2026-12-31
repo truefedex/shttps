@@ -16,14 +16,21 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.function.Consumer;
 
 public final class Utils {
     private static final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(Utils.class);
 
     private Utils() {}
 
+    public static final int DEFAULT_BUFFER_SIZE = 8192;
+
     public static void copyStream(InputStream input, OutputStream output) throws IOException {
-        byte[] buffer = new byte[8192];
+        copyStream(input, output, DEFAULT_BUFFER_SIZE);
+    }
+
+    public static void copyStream(InputStream input, OutputStream output, int bufferSize) throws IOException {
+        byte[] buffer = new byte[bufferSize];
         while (true) {
             int count = input.read(buffer);
             if (count == -1) {
@@ -33,8 +40,13 @@ public final class Utils {
         }
     }
 
-    public static void copyStream(InputStream input, OutputStream output, long amount) throws IOException {
-        byte[] buffer = new byte[8192];
+    /**
+     * Copies at most {@code amount} bytes.
+     *
+     * @return how many there were
+     */
+    public static long copyStream(InputStream input, OutputStream output, long amount, int bufferSize) throws IOException {
+        byte[] buffer = new byte[(int) Math.max(1, Math.min(bufferSize, amount))];
         long totalRead = 0;
         while (totalRead < amount) {
             int maxToRead = (int) Math.min(buffer.length, amount - totalRead);
@@ -45,6 +57,7 @@ public final class Utils {
             output.write(buffer, 0, count);
             totalRead += count;
         }
+        return totalRead;
     }
 
     public static byte[] readAllBytes(InputStream input) throws IOException {
@@ -140,6 +153,18 @@ public final class Utils {
      * treated as one.
      */
     public static boolean isLinkOrSpecial(File file) {
+        return isLinkOrSpecial(file, null);
+    }
+
+    /**
+     * {@link #isLinkOrSpecial(File)} for a caller that needs the attributes as well: they had to be
+     * read for the check, and reading them again costs as much as the check did.
+     *
+     * @param ordinaryAttributes receives the attributes of a plain file or directory, for which
+     *                           following links or not makes no difference. Not called for anything
+     *                           else, a missing file and a OneDrive placeholder included
+     */
+    public static boolean isLinkOrSpecial(File file, Consumer<BasicFileAttributes> ordinaryAttributes) {
         if (file == null) return false;
         Path path;
         BasicFileAttributes attrs;
@@ -152,7 +177,10 @@ public final class Utils {
             return true;
         }
         if (attrs.isSymbolicLink()) return true;
-        if (!attrs.isOther()) return false;
+        if (!attrs.isOther()) {
+            if (ordinaryAttributes != null) ordinaryAttributes.accept(attrs);
+            return false;
+        }
         if (File.separatorChar != '\\') return true;
         try {
             Path real = path.toRealPath();

@@ -275,7 +275,7 @@ final class LiveServer implements AutoCloseable {
         /** -1, like the desktop build of old: the case the asset handler must still validate. */
         @Override public long getAssetLastModified(String fileName) { return -1; }
         @Override public boolean isThumbnailsSupported() { return false; }
-        @Override public Set<NetworkInterface> findInterfaces(String[] allowedInterfaces) { return null; }
+        @Override public Set<NetworkInterface> findInterfaces(String[] allowedInterfaces) { return Set.of(); }
         @Override public DocumentFile getDefaultRootDir() { return DocumentFile.fromFile(root.toFile()); }
         @Override public ImageData generateCaptchaImage(String code, int width, int height) { return null; }
         @Override public XmlSerializer newXMLSerializer() { return null; }

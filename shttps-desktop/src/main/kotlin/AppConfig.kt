@@ -14,7 +14,8 @@ import java.io.File
  * disagree with the system.
  *
  * What stays in this file is what genuinely belongs to one configuration: [runningState] ("this
- * profile's server was running when we quit") and [shutdownTimeout], which is a server setting.
+ * profile's server was running when we quit", which a launch by hand restores and a start with the
+ * system ignores, see [LaunchArguments]) and [shutdownTimeout], which is a server setting.
  */
 class AppConfig(file: File, private val appState: DesktopAppState) : SHTTPSConfigImpl(file) {
 
@@ -51,7 +52,8 @@ class AppConfig(file: File, private val appState: DesktopAppState) : SHTTPSConfi
         }
 
     val tlsCertPath: String?
-        get() = getString(KEY_TLS_CERT, null)
+        //a new config file is written with an empty path rather than none
+        get() = getString(KEY_TLS_CERT, null)?.takeIf { it.isNotEmpty() }
 
     //tags of the settings sections that the user has collapsed. Only collapsed ones are stored
     //because sections are expanded by default (same approach as in the Android app)

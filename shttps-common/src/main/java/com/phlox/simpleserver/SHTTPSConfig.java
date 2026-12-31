@@ -8,6 +8,9 @@ import com.phlox.server.utils.MultiMap;
 import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.simpleserver.auth.User;
 import com.phlox.simpleserver.channels.ChannelDefinition;
+import com.phlox.simpleserver.acme.AcmeUpdater;
+import com.phlox.simpleserver.ddns.DdnsProvider;
+import com.phlox.simpleserver.mdns.LanName;
 import com.phlox.simpleserver.exec.CgiType;
 import com.phlox.simpleserver.handlers.HandlersUtils;
 import com.phlox.simpleserver.screenshare.ScreenStreamQuality;
@@ -47,6 +50,21 @@ public interface SHTTPSConfig {
     String KEY_TLS_CERT = "tls_cert";
     String KEY_TLS_CERT_KEYSTORE_PASS = "tls_cert_pass";
     String KEY_TLS_CERT_KEY_PASS = "tls_key_pass";
+    String KEY_TLS_GENERATED_CERT = "tls_generated_cert";
+    String KEY_TLS_GENERATED_KEY = "tls_generated_key";
+    String KEY_ACME_ENABLED = "acme_enabled";
+    String KEY_ACME_TERMS_ACCEPTED = "acme_terms_accepted";
+    String KEY_ACME_DIRECTORY = "acme_directory";
+    String KEY_ACME_VALIDATION = "acme_validation";
+    String KEY_ACME_ALIAS = "acme_alias";
+    String KEY_ACME_ALIAS_TOKEN = "acme_alias_token";
+    String KEY_ACME_ACCOUNT_KEY = "acme_account_key";
+    String KEY_ACME_CERT = "acme_cert";
+    String KEY_ACME_KEY = "acme_key";
+    /** Not part of an export, see {@link #getAcmeState()}. */
+    String KEY_ACME_STATE = "acme_state";
+    /** Not part of an export, see {@link #getAcmePending()}. */
+    String KEY_ACME_PENDING = "acme_pending";
     String KEY_ALLOWED_NETWORK_INTERFACES = "allowed_network_interfaces";
     String KEY_WHITE_LIST_MODE = "white_list_mode";
     String KEY_WHITE_LIST_OF_IPS = "white_list_of_ips";
@@ -62,8 +80,31 @@ public interface SHTTPSConfig {
     String KEY_AUTH_MODE = "auth_mode";
     String KEY_USERS = "users";
     String KEY_STORE_USERS_IN_DATABASE = "store_users_in_database";
+    /**
+     * Further names requests may be for while {@link #KEY_VERIFY_HOST} is on, separated by commas.
+     * To be read through {@link com.phlox.simpleserver.ddns.HostVerification}.
+     */
     String KEY_HOST = "host";
     String KEY_VERIFY_HOST = "verify_host";
+    /**
+     * The name the server is reachable by from the internet. Not to be entered in
+     * {@link #KEY_HOST} as well.
+     */
+    String KEY_EXTERNAL_HOST = "external_host";
+    String KEY_EXTERNAL_PORT = "external_port";
+    /** Whether to have the router open {@link #KEY_EXTERNAL_PORT} while the server runs. */
+    String KEY_UPNP_ENABLED = "upnp_enabled";
+    /** The name in the local network, "myservice.local"; see {@link com.phlox.simpleserver.mdns.LanName}. */
+    String KEY_LAN_NAME = "lan_name";
+    String KEY_DDNS_ENABLED = "ddns_enabled";
+    String KEY_DDNS_PROVIDER = "ddns_provider";
+    String KEY_DDNS_SERVER = "ddns_server";
+    String KEY_DDNS_USERNAME = "ddns_username";
+    String KEY_DDNS_SECRET = "ddns_secret";
+    String KEY_DDNS_URL = "ddns_url";
+    String KEY_DDNS_WIFI_ONLY = "ddns_wifi_only";
+    /** What was last sent to the provider. Not a setting, so it is left out of an export. */
+    String KEY_DDNS_STATE = "ddns_state";
     String KEY_ALLOW_USER_REGISTRATION = "allow_user_registration";
     String KEY_DEFAULT_ROLE_FOR_NEW_USER = "default_new_user_role";
     String KEY_GLOBAL_RATE_LIMIT = "global_rate_limit";
@@ -76,6 +117,9 @@ public interface SHTTPSConfig {
     String KEY_CORS_RULES = "cors_rules";
     String KEY_DEFAULT_TEXT_CHARSET = "default_text_charset";
     String KEY_HEADERS_OVERRIDES = "headers_overrides";
+    String KEY_COMPRESSION = "compression";
+    String KEY_FILE_CACHE_MAX_AGE = "file_cache_max_age";
+    String KEY_FILE_CACHE_PRIVATE = "file_cache_private";
     String KEY_WEBDAV_SUPPORT = "webdav_support";
     String KEY_ATOMIC_UPLOADS = "atomic_uploads";
     String KEY_SCREEN_SHARE = "screen_share";
@@ -235,6 +279,140 @@ public interface SHTTPSConfig {
 
     default void setTLSKeyPassword(String value) {
         setSecretString(KEY_TLS_CERT_KEY_PASS, value);
+    }
+
+    /**
+     * The certificate this server has made for itself (DER, Base64), or null. Used while the user has
+     * installed none, see {@link com.phlox.simpleserver.tls.GeneratedCertificate}. Deliberately not
+     * what {@link #getTLSCert()} returns: that one says whether there is a certificate of the user's.
+     */
+    default String getGeneratedTLSCert() {
+        return getString(KEY_TLS_GENERATED_CERT, null);
+    }
+
+    default void setGeneratedTLSCert(String value) {
+        setString(KEY_TLS_GENERATED_CERT, value);
+    }
+
+    /** The private key of {@link #getGeneratedTLSCert()} (PKCS#8, Base64), or null. */
+    default String getGeneratedTLSKey() {
+        return getSecretString(KEY_TLS_GENERATED_KEY, null);
+    }
+
+    default void setGeneratedTLSKey(String value) {
+        setSecretString(KEY_TLS_GENERATED_KEY, value);
+    }
+
+    /**
+     * Whether the server is to use a certificate of Let's Encrypt, and keep it valid, as long as the
+     * user has not installed one; see {@link com.phlox.simpleserver.acme.AcmeUpdater}.
+     */
+    default boolean isAcmeEnabled() {
+        return getBoolean(KEY_ACME_ENABLED, false);
+    }
+
+    default void setAcmeEnabled(boolean value) {
+        setBoolean(KEY_ACME_ENABLED, value);
+    }
+
+    /** Whether the user has agreed to the terms of Let's Encrypt. Nothing is sent there before. */
+    default boolean isAcmeTermsAccepted() {
+        return getBoolean(KEY_ACME_TERMS_ACCEPTED, false);
+    }
+
+    default void setAcmeTermsAccepted(boolean value) {
+        setBoolean(KEY_ACME_TERMS_ACCEPTED, value);
+    }
+
+    /**
+     * The directory of the authority. Not in the user interface: it is for trying things out with
+     * the test environment of Let's Encrypt, https://acme-staging-v02.api.letsencrypt.org/directory
+     */
+    default String getAcmeDirectory() {
+        String value = getString(KEY_ACME_DIRECTORY, "");
+        return value == null || value.isEmpty() ? AcmeUpdater.LETS_ENCRYPT_DIRECTORY : value;
+    }
+
+    default void setAcmeDirectory(String value) {
+        setString(KEY_ACME_DIRECTORY, value == null ? "" : value);
+    }
+
+    /**
+     * The {@link com.phlox.simpleserver.acme.AcmeValidation#id} the user has chosen, or empty; use
+     * {@link com.phlox.simpleserver.acme.AcmeValidation#of}.
+     */
+    default String getAcmeValidation() {
+        String value = getString(KEY_ACME_VALIDATION, "");
+        return value == null ? "" : value;
+    }
+
+    default void setAcmeValidation(String value) {
+        setString(KEY_ACME_VALIDATION, value == null ? "" : value);
+    }
+
+    /** The name at DuckDNS or deSEC a CNAME record leads to, only used to validate the domain name. */
+    default String getAcmeAlias() {
+        String value = getString(KEY_ACME_ALIAS, "");
+        return value == null ? "" : value;
+    }
+
+    default void setAcmeAlias(String value) {
+        setString(KEY_ACME_ALIAS, value == null ? "" : value);
+    }
+
+    /** The token for that name; not the one for DDNS, which may be at another provider. */
+    default String getAcmeAliasToken() {
+        String value = getSecretString(KEY_ACME_ALIAS_TOKEN, "");
+        return value == null ? "" : value;
+    }
+
+    default void setAcmeAliasToken(String value) {
+        setSecretString(KEY_ACME_ALIAS_TOKEN, value == null ? "" : value);
+    }
+
+    /** What identifies the account at the authority, or null as long as there is none. */
+    default String getAcmeAccountKey() {
+        return getSecretString(KEY_ACME_ACCOUNT_KEY, null);
+    }
+
+    default void setAcmeAccountKey(String value) {
+        setSecretString(KEY_ACME_ACCOUNT_KEY, value);
+    }
+
+    /** Belongs to {@link com.phlox.simpleserver.tls.IssuedCertificate}, as does the key. */
+    default String getAcmeCert() {
+        return getString(KEY_ACME_CERT, null);
+    }
+
+    default void setAcmeCert(String value) {
+        setString(KEY_ACME_CERT, value);
+    }
+
+    default String getAcmeKey() {
+        return getSecretString(KEY_ACME_KEY, null);
+    }
+
+    default void setAcmeKey(String value) {
+        setSecretString(KEY_ACME_KEY, value);
+    }
+
+    /** When to renew and when to try again; the business of this installation. */
+    default String getAcmeState() {
+        String value = getString(KEY_ACME_STATE, "");
+        return value == null ? "" : value;
+    }
+
+    default void setAcmeState(String value) {
+        setString(KEY_ACME_STATE, value == null ? "" : value);
+    }
+
+    /** An order that has been placed, but whose certificate has not been collected yet. */
+    default String getAcmePending() {
+        return getSecretString(KEY_ACME_PENDING, null);
+    }
+
+    default void setAcmePending(String value) {
+        setSecretString(KEY_ACME_PENDING, value);
     }
 
     /**
@@ -458,6 +636,119 @@ public interface SHTTPSConfig {
 
     default void setVerifyHost(boolean value) {
         setBoolean(KEY_VERIFY_HOST, value);
+    }
+
+    /** The domain name for access from the internet, or an empty string when there is none. */
+    default String getExternalHost() {
+        String value = getString(KEY_EXTERNAL_HOST, "");
+        return value == null ? "" : value;
+    }
+
+    default void setExternalHost(String value) {
+        setString(KEY_EXTERNAL_HOST, value == null ? "" : value);
+    }
+
+    /** The port the router forwards to this server; 0 when it is the same as {@link #getPort()}. */
+    default int getExternalPort() {
+        return getInt(KEY_EXTERNAL_PORT, 0);
+    }
+
+    default void setExternalPort(int value) {
+        setInt(KEY_EXTERNAL_PORT, value);
+    }
+
+    default boolean isUpnpEnabled() {
+        return getBoolean(KEY_UPNP_ENABLED, false);
+    }
+
+    default void setUpnpEnabled(boolean value) {
+        setBoolean(KEY_UPNP_ENABLED, value);
+    }
+
+    /** @return the name in the local network, "myservice.local", or an empty string for none. */
+    default String getLanName() {
+        String value = getString(KEY_LAN_NAME, "");
+        return value == null ? "" : value;
+    }
+
+    default void setLanName(String value) {
+        setString(KEY_LAN_NAME, value == null ? "" : value);
+    }
+
+    default boolean isDdnsEnabled() {
+        return getBoolean(KEY_DDNS_ENABLED, false);
+    }
+
+    default void setDdnsEnabled(boolean value) {
+        setBoolean(KEY_DDNS_ENABLED, value);
+    }
+
+    default DdnsProvider getDdnsProvider() {
+        return DdnsProvider.fromId(getString(KEY_DDNS_PROVIDER, DdnsProvider.DUCKDNS.id));
+    }
+
+    default void setDdnsProvider(DdnsProvider value) {
+        setString(KEY_DDNS_PROVIDER, value.id);
+    }
+
+    /** The update address for {@link DdnsProvider#DYNDNS2}; the other providers bring their own. */
+    default String getDdnsServer() {
+        String value = getString(KEY_DDNS_SERVER, "");
+        return value == null ? "" : value;
+    }
+
+    default void setDdnsServer(String value) {
+        setString(KEY_DDNS_SERVER, value == null ? "" : value);
+    }
+
+    default String getDdnsUsername() {
+        String value = getString(KEY_DDNS_USERNAME, "");
+        return value == null ? "" : value;
+    }
+
+    default void setDdnsUsername(String value) {
+        setString(KEY_DDNS_USERNAME, value == null ? "" : value);
+    }
+
+    /** The token or password for the provider. */
+    default String getDdnsSecret() {
+        String value = getSecretString(KEY_DDNS_SECRET, "");
+        return value == null ? "" : value;
+    }
+
+    default void setDdnsSecret(String value) {
+        setSecretString(KEY_DDNS_SECRET, value == null || value.isEmpty() ? null : value);
+    }
+
+    /** The template for {@link DdnsProvider#CUSTOM_URL}. A secret, because it carries the token. */
+    default String getDdnsUrl() {
+        String value = getSecretString(KEY_DDNS_URL, "");
+        return value == null ? "" : value;
+    }
+
+    default void setDdnsUrl(String value) {
+        setSecretString(KEY_DDNS_URL, value == null || value.isEmpty() ? null : value);
+    }
+
+    /**
+     * Whether a mobile device leaves the name alone while it is on a mobile network. Nothing but the
+     * Android app can tell the networks apart, so elsewhere this has no effect.
+     */
+    default boolean isDdnsWifiOnly() {
+        return getBoolean(KEY_DDNS_WIFI_ONLY, true);
+    }
+
+    default void setDdnsWifiOnly(boolean value) {
+        setBoolean(KEY_DDNS_WIFI_ONLY, value);
+    }
+
+    default String getDdnsState() {
+        String value = getString(KEY_DDNS_STATE, "");
+        return value == null ? "" : value;
+    }
+
+    default void setDdnsState(String value) {
+        setString(KEY_DDNS_STATE, value == null ? "" : value);
     }
 
     default void setConfigVersion(int value) {
@@ -729,6 +1020,75 @@ public interface SHTTPSConfig {
         setString(KEY_DEFAULT_TEXT_CHARSET, charset);
     }
 
+    /**
+     * Whether text is gzipped for the clients that take it. Read when the server starts. A single
+     * response can opt out with {@code Cache-Control: no-transform}, for which a header rule will do.
+     */
+    default boolean isCompressionEnabled() {
+        return getBoolean(KEY_COMPRESSION, true);
+    }
+
+    default void setCompressionEnabled(boolean value) {
+        setBoolean(KEY_COMPRESSION, value);
+    }
+
+    /** {@link #getFileCacheMaxAgeSeconds()} value meaning "say nothing and let the browser decide". */
+    int FILE_CACHE_UNSPECIFIED = -1;
+    /** {@link #getFileCacheMaxAgeSeconds()} value meaning "ask the server every time". */
+    int FILE_CACHE_REVALIDATE = 0;
+    /** A year, which is as long as anybody honours it. */
+    int FILE_CACHE_MAX_AGE_LIMIT_SECONDS = 365 * 24 * 60 * 60;
+
+    /**
+     * For how long a browser may show a file of the user without asking whether it has changed, or
+     * one of the two constants above. Concerns the files only: the bundled web interface is always
+     * revalidated, and listings and API responses carry no such header. A rule for
+     * {@code Cache-Control} among the header overrides takes precedence. Read per request.
+     */
+    default int getFileCacheMaxAgeSeconds() {
+        return clampFileCacheMaxAge(getInt(KEY_FILE_CACHE_MAX_AGE, FILE_CACHE_UNSPECIFIED));
+    }
+
+    default void setFileCacheMaxAgeSeconds(int seconds) {
+        setInt(KEY_FILE_CACHE_MAX_AGE, clampFileCacheMaxAge(seconds));
+    }
+
+    static int clampFileCacheMaxAge(int seconds) {
+        return Math.max(FILE_CACHE_UNSPECIFIED, Math.min(FILE_CACHE_MAX_AGE_LIMIT_SECONDS, seconds));
+    }
+
+    /**
+     * Whether only the browser itself may keep files of the user, and no proxy or CDN on the way.
+     * Off by default, and deliberately not implied by a login: sites are run behind a caching proxy
+     * on purpose, and those have a login too, for whoever maintains them. Read per request.
+     */
+    default boolean isFileCachePrivate() {
+        return getBoolean(KEY_FILE_CACHE_PRIVATE, false);
+    }
+
+    default void setFileCachePrivate(boolean value) {
+        setBoolean(KEY_FILE_CACHE_PRIVATE, value);
+    }
+
+    /**
+     * The {@code Cache-Control} value for {@link #getFileCacheMaxAgeSeconds()} and
+     * {@link #isFileCachePrivate()}, null for none.
+     */
+    static @Nullable String cacheControlFor(int maxAgeSeconds, boolean onlyInBrowser) {
+        String age = maxAgeSeconds < 0 ? null :
+                maxAgeSeconds == FILE_CACHE_REVALIDATE ? "no-cache" : "max-age=" + maxAgeSeconds;
+        if (!onlyInBrowser) return age;
+        return age == null ? "private" : "private, " + age;
+    }
+
+    default int getLimit(ServerLimit limit) {
+        return limit.clamp(getInt(limit.key, limit.defaultValue));
+    }
+
+    default void setLimit(ServerLimit limit, int value) {
+        setInt(limit.key, limit.clamp(value));
+    }
+
     default void setHeadersOverrides(@Nullable List<CustomHeadersMiddleware.Rule> rules) {
         JSONArray jRules = new JSONArray();
         if (rules != null) {
@@ -900,7 +1260,7 @@ public interface SHTTPSConfig {
      * and replace the destination only after the whole body was received, so a failed or
      * interrupted transfer leaves the previous file intact. <b>Off by default</b>: while it runs
      * the old and the new copy both occupy the disk, and users expect a file to fit into exactly
-     * as much free space as it is large. No UI yet; read when the server starts.
+     * as much free space as it is large. WebDAV reads it when the server starts.
      */
     default boolean isAtomicUploadsEnabled() {
         return getBoolean(KEY_ATOMIC_UPLOADS, false);
@@ -1070,6 +1430,30 @@ public interface SHTTPSConfig {
         if (tlsKeyPass != null) {
             result.put(KEY_TLS_CERT_KEY_PASS, tlsKeyPass);
         }
+        //the generated certificate is part of the config, so that a restored server is still the one
+        //its browsers have accepted
+        String generatedCert = getGeneratedTLSCert();
+        String generatedKey = getGeneratedTLSKey();
+        if (generatedCert != null && generatedKey != null) {
+            result.put(KEY_TLS_GENERATED_CERT, generatedCert);
+            result.put(KEY_TLS_GENERATED_KEY, generatedKey);
+        }
+        result.put(KEY_ACME_ENABLED, isAcmeEnabled());
+        result.put(KEY_ACME_TERMS_ACCEPTED, isAcmeTermsAccepted());
+        result.put(KEY_ACME_DIRECTORY, getString(KEY_ACME_DIRECTORY, ""));
+        result.put(KEY_ACME_VALIDATION, getAcmeValidation());
+        result.put(KEY_ACME_ALIAS, getAcmeAlias());
+        result.put(KEY_ACME_ALIAS_TOKEN, getAcmeAliasToken());
+        //KEY_ACME_STATE and KEY_ACME_PENDING are intentionally omitted. The certificate is not:
+        //the authority only issues so many of them for one name
+        String acmeAccountKey = getAcmeAccountKey();
+        if (acmeAccountKey != null) result.put(KEY_ACME_ACCOUNT_KEY, acmeAccountKey);
+        String acmeCert = getAcmeCert();
+        String acmeKey = getAcmeKey();
+        if (acmeCert != null && acmeKey != null) {
+            result.put(KEY_ACME_CERT, acmeCert);
+            result.put(KEY_ACME_KEY, acmeKey);
+        }
 
         String[] interfaces = getAllowedNetworkInterfaces();
         if (interfaces != null && interfaces.length > 0) {
@@ -1123,6 +1507,18 @@ public interface SHTTPSConfig {
         String host = getHost();
         if (host != null) result.put(KEY_HOST, host);
         result.put(KEY_VERIFY_HOST, getVerifyHost());
+        result.put(KEY_EXTERNAL_HOST, getExternalHost());
+        result.put(KEY_EXTERNAL_PORT, getExternalPort());
+        result.put(KEY_UPNP_ENABLED, isUpnpEnabled());
+        result.put(KEY_LAN_NAME, getLanName());
+        //KEY_DDNS_STATE is intentionally omitted - it says what this installation last sent
+        result.put(KEY_DDNS_ENABLED, isDdnsEnabled());
+        result.put(KEY_DDNS_PROVIDER, getDdnsProvider().id);
+        result.put(KEY_DDNS_SERVER, getDdnsServer());
+        result.put(KEY_DDNS_USERNAME, getDdnsUsername());
+        result.put(KEY_DDNS_SECRET, getDdnsSecret());
+        result.put(KEY_DDNS_URL, getDdnsUrl());
+        result.put(KEY_DDNS_WIFI_ONLY, isDdnsWifiOnly());
         result.put(KEY_ALLOW_USER_REGISTRATION, isAllowedUserRegistration());
         result.put(KEY_DEFAULT_ROLE_FOR_NEW_USER, getDefaultRoleForNewUser());
         result.put(KEY_GLOBAL_RATE_LIMIT, getGlobalRateLimit());
@@ -1169,6 +1565,12 @@ public interface SHTTPSConfig {
 
         String defaultCharset = getDefaultTextCharset();
         if (defaultCharset != null) result.put(KEY_DEFAULT_TEXT_CHARSET, defaultCharset);
+        result.put(KEY_COMPRESSION, isCompressionEnabled());
+        result.put(KEY_FILE_CACHE_MAX_AGE, getFileCacheMaxAgeSeconds());
+        result.put(KEY_FILE_CACHE_PRIVATE, isFileCachePrivate());
+        for (ServerLimit limit : ServerLimit.values()) {
+            result.put(limit.key, getLimit(limit));
+        }
 
         //WebDAV and screen sharing. Both KEY_WEBDAV_SUPPORT and KEY_SCREEN_SHARE were missing here
         //since they were introduced, which is exactly the kind of omission ChannelsConfigTest was
@@ -1234,6 +1636,23 @@ public interface SHTTPSConfig {
         }
         if (json.has(KEY_TLS_CERT_KEY_PASS)) {
             setTLSKeyPassword(json.optString(KEY_TLS_CERT_KEY_PASS, null));
+        }
+        if (json.has(KEY_TLS_GENERATED_CERT) && json.has(KEY_TLS_GENERATED_KEY)) {
+            setGeneratedTLSKey(json.optString(KEY_TLS_GENERATED_KEY, null));
+            setGeneratedTLSCert(json.optString(KEY_TLS_GENERATED_CERT, null));
+        }
+        if (json.has(KEY_ACME_ENABLED)) setAcmeEnabled(json.optBoolean(KEY_ACME_ENABLED, false));
+        if (json.has(KEY_ACME_TERMS_ACCEPTED)) {
+            setAcmeTermsAccepted(json.optBoolean(KEY_ACME_TERMS_ACCEPTED, false));
+        }
+        if (json.has(KEY_ACME_DIRECTORY)) setAcmeDirectory(json.optString(KEY_ACME_DIRECTORY, ""));
+        if (json.has(KEY_ACME_VALIDATION)) setAcmeValidation(json.optString(KEY_ACME_VALIDATION, ""));
+        if (json.has(KEY_ACME_ALIAS)) setAcmeAlias(json.optString(KEY_ACME_ALIAS, ""));
+        if (json.has(KEY_ACME_ALIAS_TOKEN)) setAcmeAliasToken(json.optString(KEY_ACME_ALIAS_TOKEN, ""));
+        if (json.has(KEY_ACME_ACCOUNT_KEY)) setAcmeAccountKey(json.optString(KEY_ACME_ACCOUNT_KEY, null));
+        if (json.has(KEY_ACME_CERT) && json.has(KEY_ACME_KEY)) {
+            setAcmeKey(json.optString(KEY_ACME_KEY, null));
+            setAcmeCert(json.optString(KEY_ACME_CERT, null));
         }
 
         if (json.has(KEY_ALLOWED_NETWORK_INTERFACES)) {
@@ -1325,6 +1744,22 @@ public interface SHTTPSConfig {
         if (json.has(KEY_STORE_USERS_IN_DATABASE)) setStoreUsersInDatabase(json.optBoolean(KEY_STORE_USERS_IN_DATABASE, false));
         if (json.has(KEY_HOST)) setHost(json.optString(KEY_HOST, null));
         if (json.has(KEY_VERIFY_HOST)) setVerifyHost(json.optBoolean(KEY_VERIFY_HOST, false));
+        if (json.has(KEY_EXTERNAL_HOST)) setExternalHost(json.optString(KEY_EXTERNAL_HOST, ""));
+        if (json.has(KEY_EXTERNAL_PORT)) setExternalPort(json.optInt(KEY_EXTERNAL_PORT, 0));
+        if (json.has(KEY_UPNP_ENABLED)) setUpnpEnabled(json.optBoolean(KEY_UPNP_ENABLED, false));
+        if (json.has(KEY_LAN_NAME)) {
+            String lanName = LanName.normalize(json.optString(KEY_LAN_NAME, ""));
+            if (lanName != null) setLanName(lanName);
+        }
+        if (json.has(KEY_DDNS_ENABLED)) setDdnsEnabled(json.optBoolean(KEY_DDNS_ENABLED, false));
+        if (json.has(KEY_DDNS_PROVIDER)) {
+            setDdnsProvider(DdnsProvider.fromId(json.optString(KEY_DDNS_PROVIDER, "")));
+        }
+        if (json.has(KEY_DDNS_SERVER)) setDdnsServer(json.optString(KEY_DDNS_SERVER, ""));
+        if (json.has(KEY_DDNS_USERNAME)) setDdnsUsername(json.optString(KEY_DDNS_USERNAME, ""));
+        if (json.has(KEY_DDNS_SECRET)) setDdnsSecret(json.optString(KEY_DDNS_SECRET, ""));
+        if (json.has(KEY_DDNS_URL)) setDdnsUrl(json.optString(KEY_DDNS_URL, ""));
+        if (json.has(KEY_DDNS_WIFI_ONLY)) setDdnsWifiOnly(json.optBoolean(KEY_DDNS_WIFI_ONLY, true));
         if (json.has(KEY_ALLOW_USER_REGISTRATION)) setAllowedUserRegistration(json.optBoolean(KEY_ALLOW_USER_REGISTRATION, false));
         if (json.has(KEY_DEFAULT_ROLE_FOR_NEW_USER)) setDefaultRoleForNewUser(json.optString(KEY_DEFAULT_ROLE_FOR_NEW_USER, ""));
         if (json.has(KEY_GLOBAL_RATE_LIMIT)) setGlobalRateLimit(json.optInt(KEY_GLOBAL_RATE_LIMIT, 0));
@@ -1348,6 +1783,14 @@ public interface SHTTPSConfig {
             setJSONArray(KEY_HEADERS_OVERRIDES, arr != null ? arr : new JSONArray());
         }
         if (json.has(KEY_DEFAULT_TEXT_CHARSET)) setDefaultTextCharset(json.optString(KEY_DEFAULT_TEXT_CHARSET, null));
+        if (json.has(KEY_COMPRESSION)) setCompressionEnabled(json.optBoolean(KEY_COMPRESSION, true));
+        if (json.has(KEY_FILE_CACHE_MAX_AGE)) {
+            setFileCacheMaxAgeSeconds(json.optInt(KEY_FILE_CACHE_MAX_AGE, FILE_CACHE_UNSPECIFIED));
+        }
+        if (json.has(KEY_FILE_CACHE_PRIVATE)) setFileCachePrivate(json.optBoolean(KEY_FILE_CACHE_PRIVATE, false));
+        for (ServerLimit limit : ServerLimit.values()) {
+            if (json.has(limit.key)) setLimit(limit, json.optInt(limit.key, limit.defaultValue));
+        }
 
         if (json.has(KEY_CHANNELS_ENABLED)) setChannelsEnabled(json.optBoolean(KEY_CHANNELS_ENABLED, false));
         if (json.has(KEY_ALLOW_DYNAMIC_CHANNEL_CREATION)) {

@@ -1,6 +1,7 @@
 package com.phlox.simpleserver;
 
 import com.phlox.server.SimpleHttpServer;
+import com.phlox.server.handlers.HttpsRedirectHandler;
 import com.phlox.server.handlers.RequestHandler;
 import com.phlox.server.handlers.router.middleware.Middleware;
 import com.phlox.server.handlers.router.middleware.impl.CORSMiddleware;
@@ -36,6 +37,18 @@ import com.phlox.simpleserver.channels.ChannelManager;
 import com.phlox.simpleserver.database.Database;
 import com.phlox.simpleserver.database.DatabaseMigrator;
 import com.phlox.simpleserver.database.SHTTPSDatabaseFabric;
+import com.phlox.simpleserver.acme.AcmeStatus;
+import com.phlox.simpleserver.acme.AcmeUpdater;
+import com.phlox.simpleserver.acme.AcmeValidation;
+import com.phlox.simpleserver.ddns.DdnsStatus;
+import com.phlox.simpleserver.ddns.DdnsUpdater;
+import com.phlox.simpleserver.ddns.DomainNameSettings;
+import com.phlox.simpleserver.ddns.ExternalHost;
+import com.phlox.simpleserver.ddns.HostVerification;
+import com.phlox.simpleserver.mdns.LanNameStatus;
+import com.phlox.simpleserver.mdns.MdnsResponder;
+import com.phlox.simpleserver.upnp.PortMapper;
+import com.phlox.simpleserver.upnp.PortMappingStatus;
 import com.phlox.simpleserver.exec.CgiMiddleware;
 import com.phlox.simpleserver.handlers.channels.ChannelWebSocketHandler;
 import com.phlox.simpleserver.handlers.channels.ChannelsCollectionRequestHandler;
@@ -61,20 +74,24 @@ import com.phlox.simpleserver.handlers.files.upload.UploadFileRequestHandler;
 import com.phlox.simpleserver.handlers.files.webdav.LockManager;
 import com.phlox.simpleserver.handlers.main.FilesRequestHandler;
 import com.phlox.simpleserver.handlers.system.StatusRequestHandler;
+import com.phlox.simpleserver.tls.GeneratedCertificate;
+import com.phlox.simpleserver.tls.SelfSignedCertificate;
+import com.phlox.simpleserver.tls.ServerKeyStore;
 import com.phlox.simpleserver.utils.Holder;
 import com.phlox.simpleserver.utils.SHTTPSPlatformUtils;
 import com.phlox.simpleserver.utils.ServerLogsCollector;
 
 import org.jetbrains.annotations.Nullable;
 
+import java.io.Closeable;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.UnknownHostException;
-import java.security.KeyManagementException;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.KeyManagementException;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.UnrecoverableKeyException;
@@ -100,7 +117,9 @@ public class SHTTPSApp {
     private final Holder<Database> database = new Holder<>(null);
     /** Every live WebSocket channel; handed to the channel handlers when the routes are built. */
     private final ChannelManager channelManager = new ChannelManager();
-    public final ServerLogsCollector logsCollector = new ServerLogsCollector(1000);
+    public final ServerLogsCollector logsCollector = new ServerLogsCollector(ServerLimit.LOG_ENTRIES.defaultValue);
+    /** For an application that has nowhere to show the log. Read when the server starts. */
+    public volatile boolean requestLogEnabled = true;
     public RateLimitingMiddleware rateLimitingMiddleware;
     /**
      * Limits how often one client may open a database transaction session. Separate from the global
@@ -126,6 +145,15 @@ public class SHTTPSApp {
     private volatile ScheduledFuture<?> shutdownFuture = null;
     /** The repeating sweep that collects dynamic channels nobody has used for a while. */
     private volatile ScheduledFuture<?> channelIdleSweepFuture = null;
+    /** Keeps the domain name up to date while the server runs; null when that is switched off. */
+    private volatile DdnsUpdater ddnsUpdater = null;
+    /** Keeps the port of the router open while the server runs; null when that is switched off. */
+    private volatile PortMapper portMapper = null;
+    /** Answers to the name in the local network while the server runs; null when there is none. */
+    private volatile MdnsResponder lanNameResponder = null;
+    /** Keeps the certificate of Let's Encrypt valid while the server runs; null when none is wanted. */
+    private volatile AcmeUpdater acmeUpdater = null;
+    private static final long PORT_MAPPING_DELAY_MS = 10_000L;
     public ServerVersionInfo serverVersionInfo = new ServerVersionInfo("SHTTPS", "unknown");
     public long serverStartTimeMillis;
     /** @see #getWebAssetsVersion() */
@@ -345,7 +373,10 @@ public class SHTTPSApp {
         LockManager lockManager = new LockManager();
 
         //Setup routes
-        Router router = new Router(logsCollector, globalMiddlewares);
+        logsCollector.setLimits(config.getLimit(ServerLimit.LOG_ENTRIES),
+                config.getLimit(ServerLimit.LOG_BODY_KB) * 1024);
+        ServerLogsCollector requestLog = requestLogEnabled ? logsCollector : null;
+        Router router = new Router(requestLog, globalMiddlewares);
         //file handlers
         router.addRoute("/api/file/download", Set.of("GET", "HEAD"), new StaticFileRequestHandler(config, authManager, userStore, lockManager), authMiddlewares);
         router.addRoute("/api/file/new-folder", Set.of("POST"), new NewFolderRequestHandler(config, authManager, userStore, lockManager), authMiddlewares);
@@ -456,20 +487,35 @@ public class SHTTPSApp {
             }
             @Override
             public void onServerStopped() {
-                logger.i("Server stopped");
-                //the accept thread is the one calling this. Take the app lock only for the bookkeeping
-                //and let go of it before the host callback: that callback is allowed to start or stop
-                //the server, and stop joins this thread.
-                synchronized (SHTTPSApp.this) {
-                    if (server == listenServer[0]) {
-                        server = null;
-                        releaseServerResources();
+                //a server that gave up on a full heap may run out of memory in here again, hence
+                //the finally blocks: the host has to hear about it whatever fails before that
+                boolean stoppedByItself = false;
+                try {
+                    //the accept thread is the one calling this. Take the app lock only for the bookkeeping
+                    //and let go of it before the host callback: that callback is allowed to start or stop
+                    //the server, and stop joins this thread.
+                    synchronized (SHTTPSApp.this) {
+                        if (server == listenServer[0]) {
+                            //stopServer() clears the field before it wakes the accept thread, so
+                            //nobody has asked this server to stop
+                            stoppedByItself = true;
+                            server = null;
+                            releaseServerResources();
+                        }
+                    }
+                } finally {
+                    Callback callback = SHTTPSApp.this.callback;
+                    if (callback != null) {
+                        try {
+                            callback.onServerStopped();
+                        } finally {
+                            if (stoppedByItself) {
+                                callback.onServerStoppedByItself();
+                            }
+                        }
                     }
                 }
-                Callback callback = SHTTPSApp.this.callback;
-                if (callback != null) {
-                    callback.onServerStopped();
-                }
+                logger.i(stoppedByItself ? "Server stopped by itself" : "Server stopped");
             }
             @Override
             public void onNewConnection(Socket socket, long connectionId) {
@@ -513,6 +559,7 @@ public class SHTTPSApp {
             @Override
             public void onConnectionResponse(RequestContext context, Request request, Response response) {
                 logger.d("cn#" + request.connectionId + " <" + response.code + " " + response.phrase);
+                if (requestLog != null) requestLog.onResponseReady(context, request, response);
             }
 
             @Override
@@ -528,9 +575,16 @@ public class SHTTPSApp {
         SimpleHttpServer srv = new SimpleHttpServer(router, serverCallback);
         listenServer[0] = srv;
         created = srv;
-        if (config.getVerifyHost()) {
-            srv.hostName = config.getHost();
-        }
+        srv.protocolNegotiator = platformUtils.getProtocolNegotiator();
+        srv.plainHttpDetector = platformUtils.getPlainHttpDetector();
+        srv.plainHttpHandler = new HttpsRedirectHandler(host ->
+                host.equalsIgnoreCase(config.getExternalHost()) ? ExternalHost.getPort(config) : 80);
+        srv.compressionEnabled = config.isCompressionEnabled();
+        srv.maxConnections = config.getLimit(ServerLimit.MAX_CONNECTIONS);
+        srv.connectionKeepAliveTimeoutSeconds = config.getLimit(ServerLimit.KEEP_ALIVE_SECONDS);
+        srv.maxInMemoryBodySize = config.getLimit(ServerLimit.MEMORY_BODY_MB) * 1024 * 1024;
+        srv.transferBufferSize = config.getLimit(ServerLimit.TRANSFER_BUFFER_KB) * 1024;
+        srv.hostVerifier = HostVerification.of(config);
 
         String[] allowedInterfaces = config.getAllowedNetworkInterfaces();
         if (allowedInterfaces != null && allowedInterfaces.length > 0) {
@@ -561,26 +615,22 @@ public class SHTTPSApp {
         }
 
         if (config.getUseTLS()) {
-            KeyStore cert = config.getTLSCert();
-            String certPassword = config.getTLSKeystorePassword();
-            String keyPassword = config.getTLSKeyPassword();
-            // For compatibility if key password is not set, it is assumed to be the same as the store password
-            keyPassword = (keyPassword != null && !keyPassword.isEmpty()) ? keyPassword : certPassword;
-            if (cert == null)  {
-                //use default self-signed cert
-                String password = "z47x#vt6Rm$!y;LK";
-                try (InputStream certStream = platformUtils.openAssetStream("default_self_signed.pfx")) {
-                    cert = KeyStore.getInstance("PKCS12");
-                    cert.load(certStream, password.toCharArray());
-                    keyPassword = password;
-                } catch (Exception e) {
-                    throw new IllegalStateException("Failed to load default self-signed certificate", e);
+            ServerKeyStore keys;
+            try {
+                keys = ServerKeyStore.of(config);
+                if (keys.source == ServerKeyStore.Source.SELF_SIGNED) {
+                    //the only place to look it up for the command line server
+                    logger.i("Self-signed certificate, SHA-256 fingerprint: " +
+                            SelfSignedCertificate.getFingerprint(GeneratedCertificate.getOrCreate(config).certificate));
                 }
-            } else if (certPassword == null) {
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to prepare the certificate", e);
+            }
+            if (keys.keyPassword == null) {
                 throw new IllegalStateException("Certificate password not set!");
             }
             this.server = srv;
-            srv.startListen(config.getPort(), cert, keyPassword);
+            srv.startListen(config.getPort(), keys.keyStore, keys.keyPassword);
         } else {
             this.server = srv;
             srv.startListen(config.getPort());
@@ -588,6 +638,12 @@ public class SHTTPSApp {
         listening = true;
         this.serverStartTimeMillis = System.currentTimeMillis();
         setupShutdownTimeout();
+        startPortMapping();
+        startLanName();
+        startDdns();
+        //for the router to open the port that may be needed
+        startAcme(config.isUpnpEnabled() && AcmeValidation.of(config) == AcmeValidation.PORT_443 ?
+                PORT_MAPPING_DELAY_MS : 0);
         } finally {
             if (!listening) {
                 //only the server this call created; anything else in the field is not ours to drop
@@ -633,6 +689,11 @@ public class SHTTPSApp {
      * {@link ChannelManager#closeAll} takes the channels out.
      */
     private void releaseServerResources() {
+        stopAcme();
+        stopDdns();
+        stopPortMapping();
+        stopLanName();
+
         ScheduledFuture<?> sweep = this.channelIdleSweepFuture;
         if (sweep != null) {
             sweep.cancel(false);
@@ -662,6 +723,262 @@ public class SHTTPSApp {
         //belongs to the server that just stopped: the next start builds one for whatever auth mode
         //is configured then
         this.authManager = null;
+    }
+
+    private void startDdns() {
+        stopDdns();
+        if (!config.isDdnsEnabled()) return;
+        ServerVersionInfo version = serverVersionInfo;
+        DdnsUpdater updater = new DdnsUpdater(config, new DdnsUpdater.Host() {
+            @Override
+            public boolean isNetworkSuitable() {
+                Callback callback = SHTTPSApp.this.callback;
+                return callback == null || callback.isNetworkSuitableForDdns();
+            }
+
+            @Override
+            public void onStatusChanged() {
+                notifyDdnsStatusChanged();
+            }
+        }, version == null ? "unknown" : version.version);
+        this.ddnsUpdater = updater;
+        updater.start();
+    }
+
+    private void stopDdns() {
+        DdnsUpdater updater = this.ddnsUpdater;
+        if (updater != null) {
+            updater.stop();
+            this.ddnsUpdater = null;
+        }
+    }
+
+    private void notifyDdnsStatusChanged() {
+        Callback callback = SHTTPSApp.this.callback;
+        if (callback != null) callback.onDdnsStatusChanged();
+    }
+
+    private void startAcme(long delayMs) {
+        stopAcme();
+        if (!config.getUseTLS() || !config.isAcmeEnabled() || !config.isAcmeTermsAccepted()) return;
+        if (config.getTLSCert() != null) return;//that of the user is in use
+        ServerVersionInfo version = serverVersionInfo;
+        AcmeUpdater updater = new AcmeUpdater(config, new AcmeUpdater.Host() {
+            @Override
+            public void onStatusChanged() {
+                notifyAcmeStatusChanged();
+            }
+
+            @Override
+            public void onCertificateChanged() {
+                reloadCertificate();
+            }
+
+            @Override
+            public @Nullable Closeable answerProtocol(String protocol, KeyStore keyStore, String keyPassword)
+                    throws GeneralSecurityException {
+                SimpleHttpServer srv = SHTTPSApp.this.server;
+                return srv == null ? null : srv.answerProtocol(protocol, keyStore, keyPassword);
+            }
+        }, version == null ? "unknown" : version.version);
+        this.acmeUpdater = updater;
+        updater.start(delayMs);
+    }
+
+    private void stopAcme() {
+        AcmeUpdater updater = this.acmeUpdater;
+        if (updater != null) {
+            updater.stop();
+            this.acmeUpdater = null;
+        }
+    }
+
+    private void notifyAcmeStatusChanged() {
+        Callback callback = SHTTPSApp.this.callback;
+        if (callback != null) callback.onAcmeStatusChanged();
+    }
+
+    /** Has the running server use the certificate the settings lead to now, without a restart. */
+    private void reloadCertificate() {
+        synchronized (this) {
+            SimpleHttpServer srv = this.server;
+            if (srv != null && config.getUseTLS()) {
+                try {
+                    ServerKeyStore keys = ServerKeyStore.of(config);
+                    if (keys.keyPassword != null && srv.replaceCertificate(keys.keyStore, keys.keyPassword)) {
+                        logger.i("The server uses another certificate now: " + keys.source);
+                    }
+                } catch (GeneralSecurityException | IOException e) {
+                    logger.e("Failed to replace the certificate, going on with the old one", e);
+                }
+            }
+        }
+        Callback callback = SHTTPSApp.this.callback;
+        if (callback != null) callback.onCertificateChanged();
+    }
+
+    /**
+     * To be called when the user has chosen another source for the certificate or has agreed to the
+     * terms of Let's Encrypt. The server goes on undisturbed. May take a while, so not on a UI thread.
+     */
+    public void onCertificateSettingsChanged() {
+        synchronized (this) {
+            stopAcme();
+            reloadCertificate();
+            if (isServerRunning()) startAcme(0);
+        }
+        notifyAcmeStatusChanged();
+    }
+
+    /**
+     * To be called after {@link com.phlox.simpleserver.acme.AcmeSettings#save}: what has failed
+     * before may work now. Like {@link #onCertificateSettingsChanged()} not on a UI thread.
+     */
+    public void onAcmeSettingsChanged() {
+        synchronized (this) {
+            stopAcme();
+            config.setAcmeState(null);
+            if (isServerRunning()) startAcme(0);
+        }
+        notifyAcmeStatusChanged();
+    }
+
+    /** @return the one of the running server, or null; like {@link #getDdnsUpdater()}. */
+    public @Nullable AcmeUpdater getAcmeUpdater() {
+        return acmeUpdater;
+    }
+
+    /** @return how the certificate of Let's Encrypt is doing, or null while nobody looks after it. */
+    public @Nullable AcmeStatus getAcmeStatus() {
+        AcmeUpdater updater = acmeUpdater;
+        return updater == null ? null : updater.getStatus();
+    }
+
+    private void startPortMapping() {
+        stopPortMapping();
+        if (!config.isUpnpEnabled()) return;
+        int port = config.getPort();
+        int externalPort = config.getExternalPort() > 0 ? config.getExternalPort() : port;
+        PortMapper mapper = new PortMapper(externalPort, port, this::notifyPortMappingStatusChanged);
+        this.portMapper = mapper;
+        mapper.start();
+    }
+
+    private void stopPortMapping() {
+        PortMapper mapper = this.portMapper;
+        if (mapper != null) {
+            mapper.stop();
+            this.portMapper = null;
+        }
+    }
+
+    private void notifyPortMappingStatusChanged() {
+        Callback callback = SHTTPSApp.this.callback;
+        if (callback != null) callback.onPortMappingStatusChanged();
+    }
+
+    private void startLanName() {
+        stopLanName();
+        SimpleHttpServer server = this.server;
+        String name = config.getLanName();
+        if (name.isEmpty() || server == null) return;
+        MdnsResponder responder = new MdnsResponder(name, () -> server.allowedNetworkInterfaces,
+                this::notifyLanNameStatusChanged);
+        this.lanNameResponder = responder;
+        responder.start();
+    }
+
+    private void stopLanName() {
+        MdnsResponder responder = this.lanNameResponder;
+        if (responder != null) {
+            responder.stop();
+            this.lanNameResponder = null;
+        }
+    }
+
+    private void notifyLanNameStatusChanged() {
+        Callback callback = SHTTPSApp.this.callback;
+        if (callback != null) callback.onLanNameStatusChanged();
+    }
+
+    /** To be called after {@link HostVerification#save}. A running server goes on undisturbed. */
+    public synchronized void onHostVerificationChanged() {
+        SimpleHttpServer server = this.server;
+        if (server != null) server.hostVerifier = HostVerification.of(config);
+    }
+
+    /**
+     * To be called with what {@link DomainNameSettings#save} has returned. The server itself goes on
+     * undisturbed. The name is sent to the provider again even if the address is still the same, so
+     * that the user learns whether the new settings work.
+     */
+    public void onDomainNameSettingsChanged(Set<DomainNameSettings.Change> changes) {
+        boolean ddns = changes.contains(DomainNameSettings.Change.DDNS);
+        boolean portMapping = changes.contains(DomainNameSettings.Change.PORT_MAPPING);
+        boolean lanName = changes.contains(DomainNameSettings.Change.LAN_NAME);
+        onHostVerificationChanged();//the name may be another one
+        synchronized (this) {
+            boolean running = isServerRunning();
+            if (portMapping) {
+                stopPortMapping();
+                if (running) startPortMapping();
+            }
+            if (lanName) {
+                stopLanName();
+                if (running) startLanName();
+            }
+            if (ddns) {
+                stopDdns();
+                config.setDdnsState(null);
+                if (running) startDdns();
+                //the name or the token may be another one, so what has failed before may work now
+                stopAcme();
+                config.setAcmeState(null);
+                if (running) startAcme(0);
+            }
+        }
+        if (portMapping) notifyPortMappingStatusChanged();
+        if (lanName) notifyLanNameStatusChanged();
+        if (ddns) {
+            notifyDdnsStatusChanged();
+            notifyAcmeStatusChanged();
+        }
+    }
+
+    /** @return the one of the running server, or null; like {@link #getDdnsUpdater()}. */
+    public @Nullable PortMapper getPortMapper() {
+        return portMapper;
+    }
+
+    /** @return the one of the running server, or null; like {@link #getDdnsUpdater()}. */
+    public @Nullable MdnsResponder getLanNameResponder() {
+        return lanNameResponder;
+    }
+
+    /** @return how the name in the local network is doing, or null while nobody looks after it. */
+    public @Nullable LanNameStatus getLanNameStatus() {
+        MdnsResponder responder = lanNameResponder;
+        return responder == null ? null : responder.getStatus();
+    }
+
+    /** @return how the port on the router is doing, or null while nobody looks after it. */
+    public @Nullable PortMappingStatus getPortMappingStatus() {
+        PortMapper mapper = portMapper;
+        return mapper == null ? null : mapper.getStatus();
+    }
+
+    /**
+     * @return the updater of the running server, or null while the server is stopped or DDNS is
+     * off. Replaced on every start, so it must not be held on to.
+     */
+    public @Nullable DdnsUpdater getDdnsUpdater() {
+        return ddnsUpdater;
+    }
+
+    /** @return how the domain name is doing, or null while nobody looks after it. */
+    public @Nullable DdnsStatus getDdnsStatus() {
+        DdnsUpdater updater = ddnsUpdater;
+        return updater == null ? null : updater.getStatus();
     }
 
     public void stopServer() {
@@ -818,7 +1135,36 @@ public class SHTTPSApp {
 
         default void onServerStarted() {}
 
+        /** After every stop, including the first half of a restart. */
         default void onServerStopped() {}
+
+        /**
+         * Right after {@link #onServerStopped()}, but only when nobody called {@link #stopServer()}:
+         * accepting connections failed for good. Runs on the accept thread. The server may have been
+         * started again by the time a host acts on this, so check {@link #isServerRunning()} then.
+         */
+        default void onServerStoppedByItself() {}
+
+        /** The answer of {@link #getDdnsStatus()} is another one now. May come on any thread. */
+        default void onDdnsStatusChanged() {}
+
+        /** The same for {@link #getPortMappingStatus()}. */
+        default void onPortMappingStatusChanged() {}
+
+        /** The same for {@link #getLanNameStatus()}. */
+        default void onLanNameStatusChanged() {}
+
+        /** The same for {@link #getAcmeStatus()}. */
+        default void onAcmeStatusChanged() {}
+
+        /** The server uses another certificate now, without having been restarted. */
+        default void onCertificateChanged() {}
+
+        /**
+         * Asked before every look at the external address. A mobile device says no while it is on a
+         * network the user does not want the domain name to lead to.
+         */
+        default boolean isNetworkSuitableForDdns() { return true; }
 
         default void onRouterPrepared(Router router, List<Middleware> filesRequestHandlerMiddlewares) {}
     }

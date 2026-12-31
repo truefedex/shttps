@@ -212,14 +212,18 @@ class AuthDetailsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val source = userStore
+                //first of all, as this fails if the database has a users table that is not ours
+                if (database != null) {
+                    if (source is ConfigBasedUserStore) {
+                        DatabaseMigrator.toggleUsersInDB(database, toDatabase)
+                    } else {
+                        DatabaseMigrator.requireOwnUsersTables(database)
+                    }
+                }
                 config.isStoreUsersInDatabase = toDatabase
                 val dest = shttpsApp.provideUserStore(true)
 
                 // Migrate users
-                if (database != null && source is ConfigBasedUserStore) {
-                    DatabaseMigrator.toggleUsersInDB(database, toDatabase)
-                }
-                
                 dest.deleteAll()
                 val userCount = source.count()
                 for (i in 0 until userCount) {

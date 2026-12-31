@@ -3,6 +3,7 @@ package com.phlox.server;
 import com.phlox.server.handlers.RequestHandler;
 import com.phlox.server.request.BadRequestException;
 import com.phlox.server.request.BodyInputStream;
+import com.phlox.server.request.DefaultRequestBodyConsumer;
 import com.phlox.server.request.DefaultRequestBodyReader;
 import com.phlox.server.request.DefaultRequestHeadersParser;
 import com.phlox.server.request.ExpectContinueBodyStream;
@@ -10,14 +11,17 @@ import com.phlox.server.request.Request;
 import com.phlox.server.request.RequestBodyReader;
 import com.phlox.server.request.RequestContext;
 import com.phlox.server.responses.ConnectionTakeoverHandler;
+import com.phlox.server.responses.GzipEncoding;
 import com.phlox.server.responses.Response;
 import com.phlox.server.responses.StandardResponses;
+import com.phlox.server.responses.StreamedResponse;
 import com.phlox.server.responses.TextResponse;
 import com.phlox.server.responses.UpgradeResponse;
 import com.phlox.server.utils.MultiMap;
 import com.phlox.server.utils.PayloadTooLargeException;
 import com.phlox.server.utils.SHTTPSLoggerProxy;
 import com.phlox.server.utils.SHTTPSLoggerProxy.Logger;
+import com.phlox.server.utils.Utils;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -25,6 +29,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -35,6 +40,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.security.GeneralSecurityException;
 import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
@@ -50,10 +56,9 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
-import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
 
 
 /*
@@ -87,6 +92,7 @@ public class SimpleHttpServer {
     //how much of an unread request body we are willing to drain to keep the connection reusable
     private static final int MAX_UNREAD_BODY_DRAIN_BYTES = 64 * 1024;
     private static final int UNREAD_BODY_DRAIN_READ_TIMEOUT_MS = 1000;
+    static final String CLOSE_REASON_OUT_OF_MEMORY = "out of memory";
     private static final byte[] RESPONSE_100_CONTINUE =
             (HTTP_PROTOCOL + " 100 Continue\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
 
@@ -97,16 +103,33 @@ public class SimpleHttpServer {
     private final Callback callback;
 
     private volatile ServerSocket serverSocket;
+    /** Null without TLS. */
+    private volatile ReplaceableKeyManager keyManager;
+    /** Only needed for {@link #plainHttpHandler}. */
+    private volatile SSLContext sslContext;
+    /** Null if all clients are taken for what the server expects. */
+    private volatile PlainHttpDetector detector;
+    /**
+     * Answers requests that come in plain HTTP although this server uses TLS; null to let their
+     * handshake fail. They never reach the usual handler. Has to be set before the server starts.
+     */
+    public volatile @Nullable RequestHandler plainHttpHandler = null;
+    /** Null where {@link #plainHttpHandler} is not possible. Has to be set before the server starts. */
+    public volatile @Nullable PlainHttpDetector plainHttpDetector = PlainHttpDetector.JDK;
+    /** Null where {@link #answerProtocol} is not possible. */
+    public volatile @Nullable ProtocolNegotiator protocolNegotiator = ProtocolNegotiator.JDK;
     private final Set<Socket> trackedSockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private volatile boolean shouldStopListen = false;
     private volatile boolean listenThreadRunning = false;
-    private final ThreadPoolExecutor threadPoolExecutor = (ThreadPoolExecutor) Executors.newCachedThreadPool();
+    //package-private for tests, which replace its thread factory
+    final ThreadPoolExecutor threadPoolExecutor = (ThreadPoolExecutor) Executors.newCachedThreadPool();
     private Thread listenThread;
     private final AtomicInteger activeConnections = new AtomicInteger(0);
     /** Limits of the request head (line length, header count, head read deadline) live here. */
     public final DefaultRequestHeadersParser requestHeadersParser = new DefaultRequestHeadersParser();
 
-    public volatile String hostName = null;
+    /** Closes connections whose requests are for something else; null to answer all. */
+    public volatile @Nullable HostVerifier hostVerifier = null;
 
     public volatile Set<NetworkInterface> allowedNetworkInterfaces = null;
 
@@ -120,6 +143,23 @@ public class SimpleHttpServer {
      * right away (without a response: answering would mean a TLS handshake on the accept thread).
      */
     public volatile int maxConnections = DEFAULT_MAX_CONNECTIONS;
+    /** The most one request body may take up in memory; bodies streamed elsewhere are not concerned. */
+    public volatile int maxInMemoryBodySize = DefaultRequestBodyConsumer.MAX_MULTIPART_DATA_SIZE;
+    /**
+     * How much of a file is read and sent (or received and handed on) at a time. Allocated per
+     * transfer, unlike the buffers of the connection, which stay at 8 KB: those exist for idle
+     * connections too, and output produced bit by bit would sit in a larger one for longer.
+     */
+    public volatile int transferBufferSize = Utils.DEFAULT_BUFFER_SIZE;
+    /** Whether responses are gzipped for the clients that take it, see {@link GzipEncoding}. */
+    public volatile boolean compressionEnabled = true;
+
+    /**
+     * How the accept loop rides out a full heap: it waits this long after every OutOfMemoryError
+     * and gives up only after that many of them with not one good iteration in between.
+     */
+    volatile int outOfMemoryPauseMilliseconds = 500;
+    volatile int maxOutOfMemoryErrorsInARow = 60;
 
     private final AtomicLong connectionHistoryCounter = new AtomicLong(0);
 
@@ -151,10 +191,18 @@ public class SimpleHttpServer {
     }
 
     public void startListen(ServerSocket serverSocket) {
+        startListen(serverSocket, null, null, null);
+    }
+
+    private void startListen(ServerSocket serverSocket, ReplaceableKeyManager keyManager, SSLContext sslContext,
+                             PlainHttpDetector detector) {
         if (listenThread != null && listenThread.isAlive()) {
             throw new IllegalStateException("Listen thread already running. Stop it first");
         }
         this.serverSocket = serverSocket;
+        this.keyManager = keyManager;
+        this.sslContext = sslContext;
+        this.detector = detector;
         //a stopped server may be started again
         shouldStopListen = false;
         try {
@@ -180,15 +228,58 @@ public class SimpleHttpServer {
     }
 
     public void startListen(int port, KeyStore ks, String keyPassword) throws IOException, KeyStoreException, NoSuchAlgorithmException, UnrecoverableKeyException, KeyManagementException {
-        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(ks, keyPassword.toCharArray());
+        ReplaceableKeyManager manager;
+        try {
+            manager = new ReplaceableKeyManager(ks, keyPassword);
+        } catch (KeyStoreException | NoSuchAlgorithmException | UnrecoverableKeyException e) {
+            throw e;
+        } catch (GeneralSecurityException e) {
+            throw new KeyStoreException(e);
+        }
 
         SSLContext sc = SSLContext.getInstance("TLS");
-        sc.init(kmf.getKeyManagers(), null, null);
+        sc.init(new KeyManager[]{manager}, null, null);
 
-        SSLServerSocketFactory ssf = sc.getServerSocketFactory();
-        SSLServerSocket serverSocket = (SSLServerSocket) ssf.createServerSocket(port);
-        startListen(serverSocket);
+        PlainHttpDetector detector = plainHttpHandler == null ? null : plainHttpDetector;
+        ServerSocket serverSocket = detector == null ?
+                sc.getServerSocketFactory().createServerSocket(port) : detector.listen(sc, port);
+        startListen(serverSocket, manager, sc, detector);
+    }
+
+    /**
+     * Has a server started with a key store use this one for connections from now on. Nothing is
+     * restarted, and the connections there are go on.
+     *
+     * @return false if this server does not use TLS
+     */
+    public boolean replaceCertificate(KeyStore ks, String keyPassword) throws GeneralSecurityException {
+        ReplaceableKeyManager manager = keyManager;
+        if (manager == null) return false;
+        manager.replace(ks, keyPassword);
+        return true;
+    }
+
+    /**
+     * Has clients that ask for this application protocol (ALPN) get a certificate of its own. The
+     * handshake is all they get, the connection is closed right after it. Until the result is
+     * closed; there is one such protocol at a time.
+     * <p>
+     * Meanwhile the handshake is also done with clients that are not on the list of allowed
+     * addresses, for nothing else would tell them apart. They still get no further than that.
+     *
+     * @return null if this server does not use TLS or the platform cannot do this
+     */
+    public @Nullable Closeable answerProtocol(String protocol, KeyStore ks, String keyPassword)
+            throws GeneralSecurityException {
+        ReplaceableKeyManager manager = keyManager;
+        ProtocolNegotiator negotiator = protocolNegotiator;
+        if (manager == null || negotiator == null) return null;
+        ReplaceableKeyManager.Special special =
+                new ReplaceableKeyManager.Special(protocol, ks, keyPassword, negotiator);
+        manager.special = special;
+        return () -> {
+            if (manager.special == special) manager.special = null;
+        };
     }
 
     public void stopListen() {
@@ -247,38 +338,29 @@ public class SimpleHttpServer {
         listenThreadRunning = true;
 
         if (callback != null) {
-            callback.onServerStarted();
+            try {
+                callback.onServerStarted();
+            } catch (OutOfMemoryError e) {
+                logOutOfMemory("Out of memory while starting", e);
+            }
         }
 
+        int outOfMemoryErrorsInARow = 0;
         while (!shouldStopListen) {
-            Socket socket;
             try {
-                socket = serverSocket.accept();
-            } catch (SocketTimeoutException e) {
-                continue;
-            } catch (Exception e) {
-                if (e instanceof SocketException && "Socket closed".equals(e.getMessage())) {
-                    logger.i("Server stopped listening");
+                acceptNextConnection();
+                outOfMemoryErrorsInARow = 0;
+            } catch (OutOfMemoryError e) {
+                //this thread wakes up twice a second and allocates each time, so a heap somebody
+                //else has filled is often first noticed here. Uncaught it takes the whole process
+                //down on Android, while the memory may well be free again in a moment
+                logOutOfMemory("Out of memory while accepting connections", e);
+                if (++outOfMemoryErrorsInARow >= maxOutOfMemoryErrorsInARow) {
+                    shouldStopListen = true;
                 } else {
-                    logger.stackTrace(e);
+                    pauseAfterOutOfMemory();
                 }
-                shouldStopListen = true;
-                continue;
             }
-
-            long connectionNumber = connectionHistoryCounter.incrementAndGet();
-
-            if (callback != null) {
-                callback.onNewConnection(socket, connectionNumber);
-            }
-
-            int rejectionReason = rejectionReasonFor(socket);
-            if (rejectionReason != 0) {
-                reject(socket, rejectionReason, connectionNumber);
-                continue;
-            }
-
-            dispatch(socket, connectionNumber);
         }
         try {
             ServerSocket ss = serverSocket;
@@ -287,13 +369,83 @@ public class SimpleHttpServer {
             }
         } catch (IOException e) {
             logger.e("Error closing server socket", e);
+        } catch (OutOfMemoryError e) {
+            //the loop may have been left because of a full heap; the rest still has to happen
+            logOutOfMemory("Out of memory while closing server socket", e);
         }
 
         serverSocket = null;
         listenThreadRunning = false;
 
         if (callback != null) {
-            callback.onServerStopped();
+            try {
+                callback.onServerStopped();
+            } catch (OutOfMemoryError e) {
+                logOutOfMemory("Out of memory while stopping", e);
+            }
+        }
+    }
+
+    /** One iteration of the accept loop: returns after a connection, a timeout or a failure. */
+    private void acceptNextConnection() {
+        Socket socket;
+        try {
+            socket = serverSocket.accept();
+        } catch (SocketTimeoutException e) {
+            return;
+        } catch (Exception e) {
+            //set first: logging may run out of memory, and the loop would then go on accepting
+            shouldStopListen = true;
+            if (e instanceof SocketException && "Socket closed".equals(e.getMessage())) {
+                logger.i("Server stopped listening");
+            } else {
+                logger.stackTrace(e);
+            }
+            return;
+        }
+
+        try {
+            long connectionNumber = connectionHistoryCounter.incrementAndGet();
+
+            if (callback != null) {
+                callback.onNewConnection(socket, connectionNumber);
+            }
+
+            int rejectionReason = rejectionReasonFor(socket);
+            if (rejectionReason != 0 && (rejectionReason != REASON_CLIENT_ADDRESS_NOT_ALLOWED ||
+                    getSpecialProtocol() == null)) {
+                reject(socket, rejectionReason, connectionNumber);
+                return;
+            }
+
+            dispatch(socket, rejectionReason, connectionNumber);
+        } catch (OutOfMemoryError e) {
+            //nobody else knows about this socket yet
+            closeQuietly(socket);
+            throw e;
+        }
+    }
+
+    private void pauseAfterOutOfMemory() {
+        try {
+            Thread.sleep(outOfMemoryPauseMilliseconds);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Logging allocates as well, so it must not be what finally kills the thread. */
+    private static void logOutOfMemory(String message, OutOfMemoryError error) {
+        try {
+            logger.e(message, error);
+        } catch (OutOfMemoryError ignored) {
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException | OutOfMemoryError ignored) {
         }
     }
 
@@ -347,8 +499,103 @@ public class SimpleHttpServer {
         }
     }
 
+    /** @return what {@link #answerProtocol} has been called for, or null */
+    private @Nullable String getSpecialProtocol() {
+        ReplaceableKeyManager manager = keyManager;
+        ReplaceableKeyManager.Special special = manager == null ? null : manager.special;
+        return special == null ? null : special.protocol;
+    }
+
+    /**
+     * @param rejectionReason a REASON_*, unless it is a client that asks for {@link #answerProtocol};
+     *                        otherwise 0
+     */
+    private void handleConnection(Socket accepted, int rejectionReason, long connectionNumber) {
+        Socket socket = accepted;
+        RequestHandler handler = requestHandler;
+        PlainHttpDetector detector = this.detector;
+        if (detector != null) {
+            socket = detect(accepted, detector, connectionNumber);
+            if (socket == null) return;
+            if (!(socket instanceof SSLSocket)) handler = plainHttpHandler;
+        }
+        String protocol = getSpecialProtocol();
+        ProtocolNegotiator negotiator = protocolNegotiator;
+        if (protocol != null && negotiator != null && socket instanceof SSLSocket) {
+            track(socket);
+            String closeReason = null;
+            try {
+                socket.setSoTimeout(connectionMinimalReadTimeoutMilliseconds);
+                if (negotiator.negotiate((SSLSocket) socket, protocol)) closeReason = "answered " + protocol;
+            } catch (IOException | RuntimeException e) {
+                closeReason = e.getClass().getSimpleName();
+            }
+            if (closeReason != null) {
+                untrack(socket);
+                closeQuietly(socket);
+                if (callback != null) callback.onConnectionClosed(socket, closeReason, connectionNumber);
+                return;
+            }
+        }
+        if (rejectionReason != 0) {
+            untrack(socket);
+            reject(socket, rejectionReason, connectionNumber);
+        } else {
+            handleConnection(socket, handler, connectionNumber);
+        }
+    }
+
+    /**
+     * Finds out what the client speaks. The result is tracked, for the server may be stopped at any
+     * time.
+     *
+     * @return null if the connection has been closed, which has been reported then
+     */
+    private @Nullable Socket detect(Socket accepted, PlainHttpDetector detector, long connectionNumber) {
+        track(accepted);
+        Socket socket = null;
+        String closeReason = "No request data";
+        try {
+            socket = detector.detect(accepted, sslContext, connectionMinimalReadTimeoutMilliseconds);
+            if (socket != null) track(socket);
+        } catch (Exception e) {
+            closeReason = closeReasonFor(accepted, e, connectionNumber);
+        }
+        if (socket != accepted) untrack(accepted);
+        if (socket == null) {
+            closeQuietly(accepted);
+            if (callback != null) callback.onConnectionClosed(accepted, closeReason, connectionNumber);
+        }
+        return socket;
+    }
+
+    private void track(Socket socket) {
+        synchronized (trackedSockets) {
+            trackedSockets.add(socket);
+        }
+    }
+
+    private void untrack(Socket socket) {
+        synchronized (trackedSockets) {
+            trackedSockets.remove(socket);
+        }
+    }
+
+    /** Also reports what is not just a client that has gone. */
+    private String closeReasonFor(Socket socket, Exception e, long connectionNumber) {
+        if (e instanceof SocketTimeoutException) return "timeout";
+        String message = e.getMessage();
+        if (e instanceof SocketException && message != null && message.contains("Connection reset")) {
+            return "closed by client";
+        }
+        if (callback != null) {
+            callback.onConnectionError(socket, e, connectionNumber);
+        }
+        return e.getClass().getSimpleName();
+    }
+
     /** Hands an accepted connection to a thread of its own, within {@link #maxConnections}. */
-    private void dispatch(Socket socket, long connectionNumber) {
+    private void dispatch(Socket socket, int rejectionReason, long connectionNumber) {
         if (activeConnections.incrementAndGet() > maxConnections) {
             activeConnections.decrementAndGet();
             reject(socket, REASON_TOO_MANY_CONNECTIONS, connectionNumber);
@@ -357,18 +604,25 @@ public class SimpleHttpServer {
         try {
             threadPoolExecutor.execute(() -> {
                 try {
-                    handleConnection(socket, connectionNumber);
+                    handleConnection(socket, rejectionReason, connectionNumber);
+                } catch (OutOfMemoryError e) {
+                    //thrown by a callback or by the cleanup itself, which may be left half done
+                    untrack(socket);
+                    closeQuietly(socket);
+                    logOutOfMemory("Out of memory in a connection handler", e);
                 } finally {
                     activeConnections.decrementAndGet();
                 }
             });
         } catch (RuntimeException e) {
             activeConnections.decrementAndGet();
+            closeQuietly(socket);
             logger.e("Can not start a connection handler", e);
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-            }
+        } catch (OutOfMemoryError e) {
+            //also what a thread that can not be created is reported as
+            activeConnections.decrementAndGet();
+            closeQuietly(socket);
+            logOutOfMemory("Can not start a connection handler", e);
         }
     }
 
@@ -376,28 +630,30 @@ public class SimpleHttpServer {
     private static final class Connection {
         final Socket socket;
         final long number;
-        final RequestBodyReader requestBodyReader = new DefaultRequestBodyReader();
+        final RequestHandler requestHandler;
+        final RequestBodyReader requestBodyReader;
         InputStream input;
         OutputStream output;
         //the request served last, while its body may still be in the stream
         Request lastRequest;
         String closeReason;
 
-        Connection(Socket socket, long number) {
+        Connection(Socket socket, long number, RequestHandler requestHandler, RequestBodyReader requestBodyReader) {
             this.socket = socket;
             this.number = number;
+            this.requestHandler = requestHandler;
+            this.requestBodyReader = requestBodyReader;
         }
     }
 
-    private void handleConnection(final Socket socket, long connectionNumber) {
-        synchronized (trackedSockets) {
-            trackedSockets.add(socket);
-        }
+    private void handleConnection(final Socket socket, RequestHandler requestHandler, long connectionNumber) {
+        track(socket);
         if (callback != null) {
             callback.onConnectionTracked(socket, connectionNumber);
         }
 
-        Connection connection = new Connection(socket, connectionNumber);
+        Connection connection = new Connection(socket, connectionNumber, requestHandler,
+                new DefaultRequestBodyReader(maxInMemoryBodySize, transferBufferSize));
         try (socket;
              OutputStream output = new BufferedOutputStream(socket.getOutputStream());
              InputStream input = new BufferedInputStream(socket.getInputStream())) {
@@ -417,22 +673,14 @@ public class SimpleHttpServer {
             if (lastRequest != null && lastRequest.bodyStream != null && !lastRequest.bodyStream.isFullyConsumed()) {
                 halfCloseAndDrain(socket, input);
             }
-        } catch (SocketTimeoutException e) {
-            connection.closeReason = "timeout";
         } catch (Exception e) {
-            String message = e.getMessage();
-            if (e instanceof SocketException && message != null && message.contains("Connection reset")) {
-                connection.closeReason = "closed by client";
-            } else {
-                connection.closeReason = e.getClass().getSimpleName();
-                if (callback != null) {
-                    callback.onConnectionError(socket, e, connectionNumber);
-                }
-            }
+            connection.closeReason = closeReasonFor(socket, e, connectionNumber);
+        } catch (OutOfMemoryError e) {
+            //costs this client its connection, not everybody the server
+            connection.closeReason = CLOSE_REASON_OUT_OF_MEMORY;
+            logOutOfMemory("Out of memory while serving a connection", e);
         } finally {
-            synchronized (trackedSockets) {
-                trackedSockets.remove(socket);
-            }
+            untrack(socket);
             try {
                 if (!socket.isOutputShutdown()) {
                     socket.shutdownOutput();
@@ -479,8 +727,9 @@ public class SimpleHttpServer {
             callback.onConnectionRequest(requestContext, request);
         }
 
-        String hostName = this.hostName;
-        if (hostName != null && !isRequestForHost(hostName, request.headers.get(Request.HEADER_HOST))) {
+        HostVerifier hostVerifier = this.hostVerifier;
+        if (hostVerifier != null &&
+                !hostVerifier.accepts(request.headers.get(Request.HEADER_HOST), socket.getLocalAddress())) {
             logger.w("Request host header check failed");
             return false;
         }
@@ -500,7 +749,7 @@ public class SimpleHttpServer {
         Response response = null;
         Throwable errDuringHandle = null;
         try {
-            response = requestHandler.handleRequest(requestContext, request);
+            response = connection.requestHandler.handleRequest(requestContext, request);
         } catch (Throwable e) {
             logger.stackTrace(e);
             errDuringHandle = e;
@@ -530,6 +779,20 @@ public class SimpleHttpServer {
             response = notFoundResponse();
         }
 
+        if (mayHaveBody(response, request) && StreamedResponse.isNeededFor(response)) {
+            try {
+                response = StreamedResponse.of(response);
+            } catch (IOException | RuntimeException e) {
+                //nothing is on the wire yet, so the client can still be told
+                logger.e("Can not produce the response body", e);
+                response = errorResponseFor(e);
+            }
+        }
+        //only here, behind the router: its listener logs the bodies and has to see them readable
+        if (compressionEnabled) {
+            response = GzipEncoding.apply(response, request);
+        }
+
         keepAlive = finalizeResponseHeaders(response, request, keepAlive);
 
         try {
@@ -545,7 +808,13 @@ public class SimpleHttpServer {
             callback.onConnectionResponse(requestContext, request, response);
         }
 
-        response.writeOut(connection.output);
+        if (mayHaveBody(response, request)) {
+            response.transferBufferSize = transferBufferSize;
+            response.writeOut(connection.output);
+        } else {
+            //a body the client does not expect would be taken for the next response
+            response.writeHead(connection.output);
+        }
         connection.output.flush();
         return keepAlive;
     }
@@ -620,8 +889,18 @@ public class SimpleHttpServer {
     }
 
     /**
-     * Adds the headers the server owns: framing (Content-Length, or closing the connection for a
-     * body of unknown length), Server, Connection/Keep-Alive and the additional headers.
+     * Whether a body may follow the head of this response (RFC 9112 6.3). Where it may not, there
+     * is none even if the handler supplied one.
+     */
+    private static boolean mayHaveBody(Response response, Request request) {
+        return !Request.METHOD_HEAD.equals(request.method) &&
+                response.code != 204 && response.code != 304 && response.code / 100 != 1;
+    }
+
+    /**
+     * Adds the headers the server owns: framing (Content-Length, or Transfer-Encoding for a body of
+     * unknown length, or closing the connection where the client has no use for that), Server,
+     * Connection/Keep-Alive and the additional headers.
      *
      * @param keepAlive whether the server is willing to keep the connection open
      * @return whether the connection actually stays open after this response
@@ -629,14 +908,13 @@ public class SimpleHttpServer {
     boolean finalizeResponseHeaders(Response response, Request request, boolean keepAlive) {
         //make the response length explicit, otherwise clients have to wait for the
         //connection to close to detect the end of the response body
-        if (!response.headers.containsKey(Response.HEADER_CONTENT_LENGTH) &&
-                response.code != 204 && response.code != 304 && response.code / 100 != 1 &&
-                !Request.METHOD_HEAD.equals(request.method)) {
+        if (!response.headers.containsKey(Response.HEADER_CONTENT_LENGTH) && mayHaveBody(response, request)) {
             if (response.getStream() == null) {
                 response.setContentLength(0);
+            } else if (response instanceof StreamedResponse && Request.PROTOCOL_HTTP_1_1.equals(request.protocol)) {
+                ((StreamedResponse) response).sendChunked();
             } else {
-                //body of unknown length is delimited by closing the connection
-                //(chunked responses are not supported)
+                //HTTP/1.0 knows no chunks: there the end of the connection is the end of the body
                 keepAlive = false;
             }
         }
@@ -737,32 +1015,6 @@ public class SimpleHttpServer {
         output.flush();
 
         response.getTakeoverHandler().onConnectionTakenOver(socket, request.input, output);
-    }
-
-    /**
-     * Whether the Host header names {@code hostName}, with or without a port. IPv6 literals
-     * come in brackets ("[::1]:8080"), so the port is only split off after the closing one.
-     */
-    static boolean isRequestForHost(String hostName, String hostHeader) {
-        if (hostHeader == null) {
-            return false;
-        }
-        String host = hostHeader.trim();
-        if (host.startsWith("[")) {
-            int end = host.indexOf(']');
-            if (end < 0) {
-                return false;
-            }
-            host = host.substring(1, end);
-        } else {
-            int portSeparator = host.indexOf(':');
-            if (portSeparator != -1) {
-                host = host.substring(0, portSeparator);
-            }
-        }
-        String expected = hostName.startsWith("[") && hostName.endsWith("]") ?
-                hostName.substring(1, hostName.length() - 1) : hostName;
-        return host.equalsIgnoreCase(expected);
     }
 
     public boolean isListenThreadRunning() {

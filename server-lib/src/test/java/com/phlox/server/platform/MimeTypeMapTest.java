@@ -22,6 +22,8 @@ public class MimeTypeMapTest {
         //RFC 9239 made text/javascript the standard type again
         assertEquals("text/javascript", map.getMimeTypeFromExtension("js"));
         assertEquals("font/woff2", map.getMimeTypeFromExtension("woff2"));
+        assertEquals("text/markdown", map.getMimeTypeFromExtension("md"));
+        assertEquals("text/x-log", map.getMimeTypeFromExtension("log"));
     }
 
     @Test
@@ -39,7 +41,7 @@ public class MimeTypeMapTest {
     public void extensionFromUrl() {
         assertEquals("txt", map.getFileExtensionFromUrl("file:/C:/files/notes.txt"));
         assertEquals("gz", map.getFileExtensionFromUrl("http://host/archive.tar.gz?x=1#top"));
-        //a URL encodes '#' and '?' in a file name, so cutting at them is right for its only caller
+        //a URL encodes '#' and '?' in a file name, so cutting at them is right
         assertEquals("txt", map.getFileExtensionFromUrl("file:/C:/files/a%23b.txt"));
         assertNull(map.getFileExtensionFromUrl("file:/C:/files/README"));
         assertNull(map.getFileExtensionFromUrl("http://host/dir/"));

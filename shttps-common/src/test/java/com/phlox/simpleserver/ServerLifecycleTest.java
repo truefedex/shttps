@@ -1,5 +1,6 @@
 package com.phlox.simpleserver;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -29,7 +30,9 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -130,6 +133,46 @@ public class ServerLifecycleTest {
         assertTrue(closed.get());
         assertSame(second, app.getDatabase());
         assertEventuallyRunning();
+    }
+
+    @Test
+    public void onlyAServerThatStoppedByItselfIsReportedAsSuch(@TempDir Path temp) throws Exception {
+        RootConfig config = new RootConfig();
+        config.setPort(0);
+        app = SHTTPSApp.init(config, new TestPlatform(temp), fabric());
+        BlockingQueue<String> events = new LinkedBlockingQueue<>();
+        AtomicBoolean failOnStopped = new AtomicBoolean();
+        app.callback = new SHTTPSApp.Callback() {
+            @Override
+            public void onServerStopped() {
+                events.add("stopped");
+                if (failOnStopped.get()) {
+                    throw new OutOfMemoryError("test");
+                }
+            }
+
+            @Override
+            public void onServerStoppedByItself() {
+                events.add("by itself, running: " + app.isServerRunning());
+            }
+        };
+
+        //both join the accept thread, so whatever it reports is in the queue once they return
+        app.startServer();
+        app.restartServerIfRunning();
+        assertEquals("stopped", events.poll());
+        app.stopServer();
+        assertEquals("stopped", events.poll());
+        assertNull(events.poll());
+
+        //the accept loop ends without anybody having asked the app for it. A host running out of
+        //memory in the first callback still gets the second one
+        failOnStopped.set(true);
+        app.startServer();
+        app.getServer().signalStop();
+        assertEquals("stopped", events.poll(5, TimeUnit.SECONDS));
+        assertEquals("by itself, running: false", events.poll(5, TimeUnit.SECONDS));
+        assertNull(app.getServer());
     }
 
     /** The accept thread sets the running flag after {@code startServer} has returned. */

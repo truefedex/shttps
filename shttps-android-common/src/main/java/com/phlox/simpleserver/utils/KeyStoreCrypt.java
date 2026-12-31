@@ -17,9 +17,11 @@ import java.security.PrivateKey;
 import java.security.interfaces.RSAPublicKey;
 
 import javax.crypto.Cipher;
-import javax.crypto.CipherOutputStream;
 
 public class KeyStoreCrypt {
+    /** What PKCS#1 v1.5 padding takes of every block at least. */
+    private static final int PKCS1_PADDING_SIZE = 11;
+
     private final Context context;
     private final KeyStore keyStore;
 
@@ -41,11 +43,16 @@ public class KeyStoreCrypt {
         Cipher input = Cipher.getInstance("RSA/ECB/PKCS1Padding");
         input.init(Cipher.ENCRYPT_MODE, publicKey);
 
+        //RSA takes no more than the key size minus the padding at once, so a longer value is
+        //encrypted block by block. What fits into one block looks the way it always did
+        int maxBlockSize = (publicKey.getModulus().bitLength() + 7) / 8 - PKCS1_PADDING_SIZE;
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        CipherOutputStream cipherOutputStream = new CipherOutputStream(
-                outputStream, input);
-        cipherOutputStream.write(value);
-        cipherOutputStream.close();
+        int offset = 0;
+        do {
+            int length = Math.min(maxBlockSize, value.length - offset);
+            outputStream.write(input.doFinal(value, offset, length));
+            offset += length;
+        } while (offset < value.length);
 
         return outputStream.toByteArray();
     }
@@ -55,11 +62,12 @@ public class KeyStoreCrypt {
         PrivateKey privateKey = privateKeyEntry.getPrivateKey();
         Cipher output = Cipher.getInstance("RSA/ECB/PKCS1Padding");
         output.init(Cipher.DECRYPT_MODE, privateKey);
+        int blockSize = (((RSAPublicKey) privateKeyEntry.getCertificate().getPublicKey())
+                .getModulus().bitLength() + 7) / 8;
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        CipherOutputStream cipherOutputStream = new CipherOutputStream(
-                outputStream, output);
-        cipherOutputStream.write(vals);
-        cipherOutputStream.close();
+        for (int offset = 0; offset < vals.length; offset += blockSize) {
+            outputStream.write(output.doFinal(vals, offset, Math.min(blockSize, vals.length - offset)));
+        }
         return outputStream.toByteArray();
     }
 

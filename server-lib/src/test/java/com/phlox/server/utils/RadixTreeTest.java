@@ -4,7 +4,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -87,6 +90,47 @@ class RadixTreeTest {
         // Empty string is not considered a prefix
         assertNull(radixTree.findLongestPrefix(""));
         assertNull(radixTree.findLongestPrefix("anything"));
+    }
+
+    /**
+     * Compares the tree with a plain map on keys of every length over a small alphabet, so that
+     * keys are often prefixes of one another and nodes get split in every way there is.
+     */
+    @Test
+    void testFindLongestPrefixAgreesWithAMapOnRandomKeys() {
+        Random random = new Random(42);//fixed, so that a failure can be repeated
+        Map<String, Integer> expected = new HashMap<>();
+        for (int i = 0; i < 2000; i++) {
+            String key = randomString(random, 1 + random.nextInt(12));
+            radixTree.put(key, i);
+            expected.put(key, i);
+        }
+
+        int partialMatches = 0;
+        for (int i = 0; i < 5000; i++) {
+            String query = randomString(random, random.nextInt(16));
+            Integer longest = null;
+            int length = query.length();
+            //the empty string is not considered a prefix
+            for (; length > 0 && longest == null; length--) {
+                longest = expected.get(query.substring(0, length));
+            }
+            if (longest != null && length + 1 < query.length()) partialMatches++;
+            assertEquals(longest, radixTree.findLongestPrefix(query), "query '" + query + "'");
+        }
+        assertTrue(partialMatches > 1000, "too few queries matched a shorter key: " + partialMatches);
+
+        for (Map.Entry<String, Integer> entry : expected.entrySet()) {
+            assertEquals(entry.getValue(), radixTree.get(entry.getKey()), "key '" + entry.getKey() + "'");
+        }
+    }
+
+    private static String randomString(Random random, int length) {
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append((char) ('a' + random.nextInt(4)));
+        }
+        return sb.toString();
     }
 
     private List<String> collectEqualOrLongerKeys(String prefix) {

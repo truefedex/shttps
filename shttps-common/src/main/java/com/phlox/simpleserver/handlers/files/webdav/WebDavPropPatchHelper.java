@@ -52,6 +52,10 @@ public class WebDavPropPatchHelper extends WebDavHelpersBase {
         }
 
         context.requestBodyReader.readRequestBody(request);
+        //RFC 4918, 9.2: the body MUST contain a propertyupdate element
+        if (request.body == null || request.body.size() == 0) {
+            return StandardResponses.BAD_REQUEST("The request body is empty");
+        }
 
         // We analyze which properties the client wants to set/remove.
         // We only need their names (namespace + local), we ignore the values.
@@ -89,8 +93,6 @@ public class WebDavPropPatchHelper extends WebDavHelpersBase {
 
     private List<QName> parseProppatchProps(byte[] body) throws Exception {
         List<QName> result = new ArrayList<>();
-        if (body == null || body.length == 0) return result;
-
         XmlPullParser p = platform.newXMLPullParser();
         p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
         try { p.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false); }

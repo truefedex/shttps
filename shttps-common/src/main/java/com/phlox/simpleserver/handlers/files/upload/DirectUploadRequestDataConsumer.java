@@ -6,6 +6,7 @@ import com.phlox.server.request.Request;
 import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.simpleserver.SHTTPSApp;
 import com.phlox.simpleserver.SHTTPSConfig;
+import com.phlox.simpleserver.ServerLimit;
 import com.phlox.simpleserver.auth.User;
 import com.phlox.simpleserver.handlers.files.webdav.LockManager;
 import com.phlox.simpleserver.utils.DocumentFileUtils;
@@ -27,11 +28,14 @@ public class DirectUploadRequestDataConsumer extends DefaultRequestBodyConsumer 
     private final User user;
     private final SHTTPSConfig config;
     private final StorageQuota quota;
+    private final int bufferSize;
     private final LockManager locks;
     private final String lockToken;
     private final List<StagedUpload> staged = new ArrayList<>();
 
     public DirectUploadRequestDataConsumer(SHTTPSConfig config, User user, StorageQuota quota, LockManager locks, String lockToken) {
+        super(config.getLimit(ServerLimit.MEMORY_BODY_MB) * 1024 * 1024);
+        this.bufferSize = config.getLimit(ServerLimit.TRANSFER_BUFFER_KB) * 1024;
         this.config = config;
         this.user = user;
         this.quota = quota;
@@ -94,13 +98,13 @@ public class DirectUploadRequestDataConsumer extends DefaultRequestBodyConsumer 
 
             DocumentFile file = uploadDir.findFile(fileName);
             long previousSize = file != null ? file.length() : 0;
-            boolean atomic = config.isAtomicUploadsEnabled();
+            boolean atomic = config.isAtomicUploadsEnabled() && uploadDir.canRenameChildren();
             //staged, the old file stays on disk next to the new one until the commit
             if (!quota.hasSpaceFor(uploadDir, fileSize, atomic ? 0 : previousSize)) {
                 throw new UploadException(413, ERROR_MSG_NO_SPACE_LEFT);
             }
             if (atomic) {
-                StagedUpload upload = StagedUpload.open(uploadDir, type, fileName, file, quota, fileSize,
+                StagedUpload upload = StagedUpload.open(uploadDir, type, fileName, file, quota, fileSize, bufferSize,
                         msg -> new UploadException(413, msg),
                         tmp -> SHTTPSApp.getInstance().platformUtils.openOutputStream(tmp.getUri()));
                 staged.add(upload);
@@ -122,7 +126,8 @@ public class DirectUploadRequestDataConsumer extends DefaultRequestBodyConsumer 
                             1024 * 1024,//trigger callback to check available storage each 1 Mb,
                             quota.newWriteListener(uploadDir, file, fileSize, previousSize,
                                     msg -> new UploadException(413, msg))
-                    )
+                    ),
+                    bufferSize
             );
         } else if (name.equals("emptyDirs[]")) {
             return super.prepareBinaryOutputForMultipartData(request, contentType, name, fileName, partHeaders);

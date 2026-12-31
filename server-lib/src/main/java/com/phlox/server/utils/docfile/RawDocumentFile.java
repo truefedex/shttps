@@ -29,7 +29,8 @@ public class RawDocumentFile extends DocumentFile {
      * Metadata snapshot obtained with a single readAttributes() call and cached for the
      * lifetime of this instance (instances are short-lived, typically one request).
      * Mutating operations on this instance reset the cache, but external filesystem
-     * changes made after the first metadata query are not observed.
+     * changes made after the first metadata query are not observed - or, for an instance that
+     * came from {@link #listFiles()}, changes made after the listing.
      */
     private static class FileAttributes {
         boolean exists;
@@ -39,6 +40,17 @@ public class RawDocumentFile extends DocumentFile {
         long length;
         long lastModified;
         long created;
+
+        void fill(BasicFileAttributes attrs) {
+            exists = true;
+            directory = attrs.isDirectory();
+            regularFile = attrs.isRegularFile();
+            length = attrs.size();
+            lastModified = attrs.lastModifiedTime().toMillis();
+            long birthTime = attrs.creationTime().toMillis();
+            // Filesystems without birth time support report 0 here
+            created = birthTime > 0 ? birthTime : lastModified;
+        }
     }
 
     public static File getFile(DocumentFile document) {
@@ -66,21 +78,20 @@ public class RawDocumentFile extends DocumentFile {
         final FileAttributes result = new FileAttributes();
         try {
             Path path = file.toPath();
-            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
-            result.exists = true;
-            result.directory = attrs.isDirectory();
-            result.regularFile = attrs.isRegularFile();
-            result.length = attrs.size();
-            result.lastModified = attrs.lastModifiedTime().toMillis();
-            long created = attrs.creationTime().toMillis();
-            // Filesystems without birth time support report 0 here
-            result.created = created > 0 ? created : result.lastModified;
+            result.fill(Files.readAttributes(path, BasicFileAttributes.class));
             result.symbolicLink = Files.isSymbolicLink(path);
         } catch (IOException | RuntimeException e) {
             // Missing file or broken symlink: keep File-compatible defaults
             // (exists=false, length=0, lastModified=0)
         }
         return result;
+    }
+
+    /** Takes attributes somebody has already read; the entry must not be a symbolic link. */
+    private void rememberAttributes(BasicFileAttributes attrs) {
+        FileAttributes attributes = new FileAttributes();
+        attributes.fill(attrs);
+        mAttributes = attributes;
     }
 
     private void invalidateAttributes() {
@@ -213,8 +224,9 @@ public class RawDocumentFile extends DocumentFile {
         }
         for (File file : files) {
             //links, junctions and special files are not part of the share; see Utils.isLinkOrSpecial
-            if (Utils.isLinkOrSpecial(file)) continue;
-            results.add(new RawDocumentFile(this, file));
+            RawDocumentFile child = new RawDocumentFile(this, file);
+            if (Utils.isLinkOrSpecial(file, child::rememberAttributes)) continue;
+            results.add(child);
         }
         return results.toArray(new DocumentFile[0]);
     }

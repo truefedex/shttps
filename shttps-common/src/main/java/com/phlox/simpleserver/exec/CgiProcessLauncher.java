@@ -12,6 +12,7 @@ import com.phlox.server.utils.docfile.DocumentFile;
 import com.phlox.server.utils.docfile.RawDocumentFile;
 import com.phlox.simpleserver.SHTTPSConfig;
 import com.phlox.simpleserver.auth.User;
+import com.phlox.simpleserver.ddns.HostVerification;
 
 import org.jetbrains.annotations.Nullable;
 
@@ -22,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CgiProcessLauncher extends ExternalProcessLauncher {
     private final SHTTPSLoggerProxy.Logger logger = SHTTPSLoggerProxy.getLogger(getClass());
@@ -64,19 +66,7 @@ public class CgiProcessLauncher extends ExternalProcessLauncher {
             logger.stackTrace(e);
             return StandardResponses.INTERNAL_SERVER_ERROR(e.getMessage());
         }
-        if (executionTimeout != null && executionTimeout > 0) {
-            final Process p = process;
-            Thread timeoutThread = new Thread(() -> {
-                try {
-                    Thread.sleep(executionTimeout);
-                    destroyProcessForcibly(p);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "CGI-ProcessTimeout");
-            timeoutThread.setDaemon(true);
-            timeoutThread.start();
-        }
+        AtomicBoolean timedOut = startTimeoutThread(process, executionTimeout, "CGI-ProcessTimeout");
         InputStream processInput = process.getInputStream();
         OutputStream processOutput = process.getOutputStream();
 
@@ -142,7 +132,9 @@ public class CgiProcessLauncher extends ExternalProcessLauncher {
         String[] headerLines = headerText.split("\r?\n");
         int statusCode = 200;
         String statusPhrase = StandardResponses.PHRASE_OK;
-        MultiMap<String, String> responseHeaders = new MultiMap<>();
+        //the server looks these up to frame and encode the response, and "content-length" is as
+        //good a spelling as any
+        MultiMap<String, String> responseHeaders = MultiMap.caseInsensitive();
 
         for (String headerLine : headerLines) {
             if (headerLine.trim().isEmpty()) {
@@ -174,7 +166,7 @@ public class CgiProcessLauncher extends ExternalProcessLauncher {
         }
 
         // Create ProcessDataStreamer that will read the remaining body from processInput
-        ProcessDataStreamer dataStreamer = new ProcessDataStreamer(process, processInput);
+        ProcessDataStreamer dataStreamer = new ProcessDataStreamer(process, processInput, timedOut);
         dataStreamer.startDataGenerationThread();
         Response response = new Response(dataStreamer.getInputStream());
         response.code = statusCode;
@@ -299,8 +291,8 @@ public class CgiProcessLauncher extends ExternalProcessLauncher {
             env.put("SERVER_PORT", serverPort);
         } else {
             // Fallback to values from config
-            String configuredHost = config.getHost();
-            env.put("SERVER_NAME", configuredHost != null ? configuredHost : "localhost");
+            List<String> names = HostVerification.getAdditionalNames(config);
+            env.put("SERVER_NAME", names.isEmpty() ? "localhost" : names.get(0));
             env.put("SERVER_PORT", Integer.toString(config.getPort()));
         }
         
